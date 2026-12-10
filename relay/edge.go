@@ -45,6 +45,15 @@ const (
 	EdgeEventRate     = 10.0
 	EdgeEventBurst    = 50.0
 	EdgeStateInterval = time.Second
+	// EdgeDefaultMCPFrameBytes and EdgeMaxMCPFrameBytes bound mcp_request and mcp_response frames on a connection
+	// that serves a local MCP server and said in hello it takes them (ServerConfig.EdgeMCPFrameBytes picks the
+	// value). Device frames stay at EdgeMaxFrameBytes.
+	EdgeDefaultMCPFrameBytes = 4 << 20
+	EdgeMaxMCPFrameBytes     = 64 << 20
+	// EdgeDefaultMCPConcurrency is how many MCP calls may be in flight to one endpoint (ServerConfig.EdgeMCPConcurrency).
+	EdgeDefaultMCPConcurrency = 4
+	// EdgeMaxWelcomeBodyBytes caps the body of the welcome push route.
+	EdgeMaxWelcomeBodyBytes = 1 << 20
 
 	edgeKeyPrefix         = "are_"
 	edgeMaxKeyBytes       = 512
@@ -144,9 +153,39 @@ type EdgeAnnouncement struct {
 // the announcement; the relay derives the welcome frame's accepted map (resource key -> accepted command names)
 // from them, and uses them to check later frames and to route commands and MCP calls. Pending maps a resource key
 // to the command names waiting for approval.
+//
+// The welcome frame also carries "limits": {"mcp_frame_bytes": N}, the largest mcp_request or mcp_response frame
+// on this connection. The relay works N out itself (EdgeMCPFrameBytes, what the client said in hello, whether an
+// mcp_server resource is accepted); a limits field in an EdgeWelcome body is ignored.
 type EdgeWelcome struct {
 	Resources []EdgeResource      `json:"resources"`
 	Pending   map[string][]string `json:"pending,omitempty"`
+}
+
+// EdgeLimits is the welcome frame's limits object; a client's hello may carry one too, saying the most it takes.
+type EdgeLimits struct {
+	MCPFrameBytes int `json:"mcp_frame_bytes"`
+}
+
+// edgeMCPFrameBytes is the configured MCP frame limit, clamped.
+func (s *Server) edgeMCPFrameBytes() int {
+	n := s.Config.EdgeMCPFrameBytes
+	switch {
+	case n <= 0:
+		return EdgeDefaultMCPFrameBytes
+	case n < EdgeMaxFrameBytes:
+		return EdgeMaxFrameBytes
+	case n > EdgeMaxMCPFrameBytes:
+		return EdgeMaxMCPFrameBytes
+	}
+	return n
+}
+
+func (s *Server) edgeMCPConcurrency() int {
+	if n := s.Config.EdgeMCPConcurrency; n > 0 {
+		return n
+	}
+	return EdgeDefaultMCPConcurrency
 }
 
 // Connectivity statuses.
@@ -525,17 +564,23 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 	s.runEdgeSession(ws, id)
 }
 
-// handleEdgeEndpoint serves POST /relay/edge/endpoints/{id}/close {"reason":"revoked"|"rotated"} behind the relay
-// token: control calls it on revoke and rotate.
+// handleEdgeEndpoint serves the relay-token routes about one endpoint, both called by control:
+//
+//	POST /relay/edge/endpoints/{id}/close    {"reason":"revoked"|"rotated"}  on revoke and rotate
+//	POST /relay/edge/endpoints/{id}/welcome  an EdgeWelcome                  after an admin approves or rejects
 func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, EdgeEndpointPrefix), "/")
 	parts := strings.Split(rest, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] != "close" {
+	if len(parts) != 2 || parts[0] == "" || (parts[1] != "close" && parts[1] != "welcome") {
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if parts[1] == "welcome" {
+		s.handleEdgeWelcomePush(w, r, parts[0])
 		return
 	}
 	var body struct {
@@ -555,6 +600,45 @@ func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": parts[0], "closed": closed})
 }
 
+// handleEdgeWelcomePush replaces a connected endpoint's accepted set with the posted EdgeWelcome (the same JSON
+// control's announce answers) and sends the device a new welcome. 200 {"endpoint_id","pushed"}: pushed is false
+// when the endpoint has no ready connection (it gets the new set on its next hello). 400 for a body that is not
+// an EdgeWelcome: invalid JSON, no resources array, or a resource without a key.
+func (s *Server) handleEdgeWelcomePush(w http.ResponseWriter, r *http.Request, endpointID string) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, EdgeMaxWelcomeBodyBytes+1))
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	if len(raw) > EdgeMaxWelcomeBodyBytes {
+		http.Error(w, "welcome body over 1 MB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil || probe == nil {
+		http.Error(w, "body must be a JSON object (an EdgeWelcome)", http.StatusBadRequest)
+		return
+	}
+	if res, ok := probe["resources"]; !ok || !strings.HasPrefix(strings.TrimSpace(string(res)), "[") {
+		http.Error(w, "resources must be an array", http.StatusBadRequest)
+		return
+	}
+	var welcome EdgeWelcome
+	if err := json.Unmarshal(raw, &welcome); err != nil {
+		http.Error(w, "invalid welcome: "+truncate(err.Error(), 200), http.StatusBadRequest)
+		return
+	}
+	for i, res := range welcome.Resources {
+		if strings.TrimSpace(res.Key) == "" {
+			http.Error(w, fmt.Sprintf("resources[%d] has no key", i), http.StatusBadRequest)
+			return
+		}
+	}
+	pushed := s.PushEdgeWelcome(endpointID, welcome)
+	log.Printf("relay: edge endpoint %s: welcome pushed by the platform (delivered=%v)", endpointID, pushed)
+	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": endpointID, "pushed": pushed})
+}
+
 // forwardEdgeMCP serves the MCP forward route for an mcp_server resource of a connected endpoint (spec section 7):
 // the request goes over the endpoint's socket as an mcp_request frame naming the resource, and the mcp_response
 // status and body come back as today's forward answers. It reports false when resourceID is not such a resource.
@@ -563,23 +647,31 @@ func (s *Server) forwardEdgeMCP(w http.ResponseWriter, r *http.Request, resource
 	if !ok {
 		return false
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, EdgeMaxFrameBytes+1))
+	limit := ec.mcpFrameLimit()
+	tooLarge := fmt.Sprintf("request too large for an edge frame (%d bytes on this connection)", limit)
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)
 		return true
 	}
-	if len(body) > EdgeMaxFrameBytes {
-		http.Error(w, "request too large for an edge frame (64 KB)", http.StatusRequestEntityTooLarge)
+	if len(body) > limit {
+		http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
 		return true
 	}
 	if !json.Valid(body) {
 		http.Error(w, "body must be JSON", http.StatusBadRequest)
 		return true
 	}
+	if !ec.acquireMCP() {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, fmt.Sprintf("too many MCP calls in flight to this endpoint (at most %d)", cap(ec.mcpSlots)), http.StatusTooManyRequests)
+		return true
+	}
+	defer ec.releaseMCP()
 	reqID := uuid.NewString()
 	frame, err := json.Marshal(edgeMCPRequest{V: EdgeProtocolVersion, Type: "mcp_request", ID: reqID, Resource: key, Body: body})
-	if err != nil || len(frame) > EdgeMaxFrameBytes {
-		http.Error(w, "request too large for an edge frame (64 KB)", http.StatusRequestEntityTooLarge)
+	if err != nil || len(frame) > limit {
+		http.Error(w, tooLarge, http.StatusRequestEntityTooLarge)
 		return true
 	}
 	respCh := ec.base.Mux.RegisterResponse(reqID)

@@ -19,4 +19,7 @@ var OAuthScopesSupported = []string{
 	"memory:read", "memory:write",
 	"chat:read", "chat:write",
 	"work:read", "work:write",
+	// AgentRuntime Edge (devices, endpoints, local MCP servers): the go-authz wires of the same names. PATs already
+	// carry them; listing them here lets OAuth clients ask for them.
+	"edge:read", "edge:command", "edge:write",
 }

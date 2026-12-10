@@ -73,6 +73,14 @@ type ServerConfig struct {
 	// EdgeBackend verifies device keys and takes announcements, connectivity, events and state for the Edge
 	// connect route (edge.go). Without one, every device connect answers 503.
 	EdgeBackend EdgeBackend
+	// EdgeMCPFrameBytes caps mcp_request and mcp_response frames on an Edge connection that serves an accepted
+	// mcp_server resource and announced in hello that it takes larger frames (ar connect does). Zero means
+	// EdgeDefaultMCPFrameBytes (4 MB); values are clamped to [EdgeMaxFrameBytes, EdgeMaxMCPFrameBytes]. Every
+	// other frame, and every frame of a device connection, stays at EdgeMaxFrameBytes (64 KB).
+	EdgeMCPFrameBytes int
+	// EdgeMCPConcurrency caps the MCP calls in flight to one endpoint; more are answered 429. Zero means
+	// EdgeDefaultMCPConcurrency (4).
+	EdgeMCPConcurrency int
 }
 
 
