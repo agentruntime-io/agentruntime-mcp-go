@@ -1,0 +1,615 @@
+package relay
+
+// Edge, Phase 2 (monorepo docs/architecture/EDGE_PHASE2_SPEC.md sections 3, 4, 7 and 9): devices keep one outbound
+// WebSocket to the relay, authenticated with their own endpoint key, and speak version 1 of the Edge frames. This
+// file holds the router-facing API (EdgeBackend, the command call, the close route) and the endpoint connection
+// table; edge_conn.go runs one device socket.
+//
+// The relay never calls control-service itself. The router implements EdgeBackend on top of control's internal
+// edge routes and passes it in ServerConfig.EdgeBackend.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const (
+	// EdgeConnectPath is the device WebSocket route. The device key travels only in Authorization: Bearer are_….
+	EdgeConnectPath = "/v1/edge/connect"
+	// EdgeEndpointPrefix starts the relay-token routes about one endpoint: POST {prefix}{endpoint_id}/close.
+	EdgeEndpointPrefix = "/relay/edge/endpoints/"
+
+	EdgeProtocolVersion = 1
+	// EdgeMaxFrameBytes caps every frame in both directions (spec section 9, D4).
+	EdgeMaxFrameBytes = 64 * 1024
+	// EdgeMaxJSONDepth caps the nesting of a frame's JSON (spec section 9).
+	EdgeMaxJSONDepth = 32
+	// EdgeCommandDefaultTimeout and EdgeCommandMaxTimeout bound the wait for a command's ack (D3).
+	EdgeCommandDefaultTimeout = 10 * time.Second
+	EdgeCommandMaxTimeout     = 60 * time.Second
+	// EdgeVerifyCacheMaxTTL is the longest a verified key is trusted without asking the backend again.
+	EdgeVerifyCacheMaxTTL = 60 * time.Second
+	// EdgeEventRate and EdgeEventBurst are the per-endpoint event limit; EdgeStateInterval the per-resource state
+	// limit (D4).
+	EdgeEventRate     = 10.0
+	EdgeEventBurst    = 50.0
+	EdgeStateInterval = time.Second
+
+	edgeKeyPrefix         = "are_"
+	edgeMaxKeyBytes       = 512
+	edgeDefaultPing       = 30 * time.Second
+	edgeDefaultStaleAfter = 90 * time.Second
+	edgeDefaultHelloWait  = 30 * time.Second
+	edgeBackendTimeout    = 15 * time.Second
+	edgeSeenInterval      = time.Minute
+	edgeVerifyCacheMax    = 10000
+)
+
+// Close reasons of the close frame (spec section 3.2).
+const (
+	EdgeCloseRevoked        = "revoked"
+	EdgeCloseRotated        = "rotated"
+	EdgeCloseReplaced       = "replaced"
+	EdgeCloseServerShutdown = "server_shutdown"
+)
+
+// Resource types (Phase 1).
+const (
+	EdgeResourceDevice    = "device"
+	EdgeResourceMCPServer = "mcp_server"
+)
+
+// ErrEdgeInvalidKey is what EdgeBackend.Verify returns for a malformed, unknown, wrong or revoked key. The relay
+// answers 401 for it; any other Verify error is read as "the backend cannot answer" and gets 503 (fail closed).
+var ErrEdgeInvalidKey = errors.New("relay: edge key is malformed, unknown, wrong or revoked")
+
+// EdgeRefusal is a definite "no" from the backend with a code for the device's error frame: Announce returns one
+// for a capability document control refuses (code invalid_capabilities), Event and State for an event or state
+// control refuses. Any other error from those calls is read as "the backend is unavailable".
+type EdgeRefusal struct {
+	Code    string
+	Message string
+}
+
+func (e *EdgeRefusal) Error() string { return "edge: refused: " + e.Code + ": " + e.Message }
+
+// EdgeEndpoint names the endpoint a backend call is about. It always comes from the verify answer, never from
+// the device.
+type EdgeEndpoint struct {
+	TenantID   string
+	EndpointID string
+	ProjectID  string
+}
+
+// EdgeIdentity is the verify answer: control's POST /internal/edge/credentials/verify body decodes into it as is.
+type EdgeIdentity struct {
+	EndpointID      string         `json:"endpoint_id"`
+	TenantID        string         `json:"tenant_id"`
+	ProjectID       string         `json:"project_id,omitempty"`
+	Name            string         `json:"name,omitempty"`
+	Kind            string         `json:"kind,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	Resources       []EdgeResource `json:"resources"`
+	CacheTTLSeconds int            `json:"cache_ttl_seconds,omitempty"`
+}
+
+// EdgeResource is one of an endpoint's resources with its accepted capabilities only.
+type EdgeResource struct {
+	ID           string           `json:"id"`
+	Key          string           `json:"key"`
+	ResourceType string           `json:"resource_type"`
+	Name         string           `json:"name,omitempty"`
+	Capabilities EdgeCapabilities `json:"capabilities"`
+}
+
+// EdgeCapabilities is what a resource may do (Phase 1 capability document, accepted part).
+type EdgeCapabilities struct {
+	Commands    map[string]EdgeCommandSpec `json:"commands,omitempty"`
+	Events      map[string]EdgeEventSpec   `json:"events,omitempty"`
+	StateSchema json.RawMessage            `json:"state_schema,omitempty"`
+	MCPURL      string                     `json:"mcp_url,omitempty"`
+}
+
+// EdgeCommandSpec is one accepted command.
+type EdgeCommandSpec struct {
+	Description string          `json:"description,omitempty"`
+	Class       string          `json:"class,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+// EdgeEventSpec is one accepted event.
+type EdgeEventSpec struct {
+	Description   string          `json:"description,omitempty"`
+	PayloadSchema json.RawMessage `json:"payload_schema,omitempty"`
+}
+
+// EdgeAnnouncement is what a device's hello carries.
+type EdgeAnnouncement struct {
+	FirmwareVersion string
+	Capabilities    json.RawMessage // the capability document, as the device sent it
+}
+
+// EdgeWelcome is the announce answer. Resources are the endpoint's resources with their accepted capabilities after
+// the announcement; the relay derives the welcome frame's accepted map (resource key -> accepted command names)
+// from them, and uses them to check later frames and to route commands and MCP calls. Pending maps a resource key
+// to the command names waiting for approval.
+type EdgeWelcome struct {
+	Resources []EdgeResource      `json:"resources"`
+	Pending   map[string][]string `json:"pending,omitempty"`
+}
+
+// Connectivity statuses.
+const (
+	EdgeOnline  = "online"  // welcome sent; FirmwareVersion set
+	EdgeOffline = "offline" // the socket ended; Reason says why
+	EdgeSeen    = "seen"    // still connected: update last_seen_at (at most once a minute)
+)
+
+// EdgeConnectivity is one connectivity change of an endpoint.
+type EdgeConnectivity struct {
+	Status          string
+	FirmwareVersion string
+	// Reason, for offline: disconnect, heartbeat_timeout, replaced is never sent (the new session stays online),
+	// revoked, rotated, server_shutdown, hello_timeout or announce_failed.
+	Reason string
+	At     time.Time
+}
+
+// EdgeEvent is an event the relay accepted: its resource and event are accepted, it is within the rate limit and
+// its payload passes the event's payload_schema.
+type EdgeEvent struct {
+	ResourceID string
+	Resource   string // the resource key
+	Event      string
+	// Key is the device's idempotency key, empty when it sent none. EventKey is the trigger event key
+	// "<endpoint_id>:<key>"; without a device key the relay makes a random one and dedup cannot help.
+	Key        string
+	EventKey   string
+	Payload    json.RawMessage // {} when the device sent none
+	ReceivedAt time.Time
+}
+
+// EdgeState is a state report the relay accepted: its resource is accepted, it is within one update per second and
+// it passes the resource's state_schema.
+type EdgeState struct {
+	ResourceID string
+	Resource   string
+	State      json.RawMessage
+	ReceivedAt time.Time
+}
+
+// EdgeBackend is what the router implements on top of control-service. Every call gets a context with a timeout.
+type EdgeBackend interface {
+	// Verify checks a device key. ErrEdgeInvalidKey for a bad key (401); any other error is 503.
+	Verify(ctx context.Context, key string) (EdgeIdentity, error)
+	// Announce applies the Phase 1 rules to the capability document of a hello and returns the welcome content.
+	// *EdgeRefusal refuses the document (the device gets an error frame and no welcome).
+	Announce(ctx context.Context, ep EdgeEndpoint, a EdgeAnnouncement) (EdgeWelcome, error)
+	// Connectivity reports online, offline and last-seen changes.
+	Connectivity(ctx context.Context, ep EdgeEndpoint, c EdgeConnectivity) error
+	// Event hands over an accepted event (to the trigger engine).
+	Event(ctx context.Context, ep EdgeEndpoint, ev EdgeEvent) error
+	// State stores an accepted state report.
+	State(ctx context.Context, ep EdgeEndpoint, st EdgeState) error
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Commands.
+
+// Command outcomes (spec section 4).
+const (
+	EdgeCommandDone         = "done"
+	EdgeCommandFailed       = "failed"
+	EdgeCommandUnknown      = "unknown"       // no ack in time, or the socket dropped after sending: may or may not have run
+	EdgeCommandNotConnected = "not_connected" // nothing was sent
+)
+
+// EdgeCommand is one command to deliver. Name the resource by ID (res_…) or Key.
+type EdgeCommand struct {
+	// ID is the command's lifecycle id; a retry with the same id is answered by the device from its dedup memory.
+	// Empty: the relay makes one.
+	ID         string
+	ResourceID string
+	Resource   string // resource key, when ResourceID is empty
+	Command    string
+	Args       json.RawMessage // {} when empty
+	// Timeout is how long to wait for the ack, and the frame's ttl_ms: 0 means 10 s, more than 60 s means 60 s.
+	Timeout time.Duration
+}
+
+// EdgeCommandResult is the device's answer, or why there is none.
+type EdgeCommandResult struct {
+	ID     string
+	Status string          // done | failed | unknown | not_connected
+	Result json.RawMessage // with done (and failed, when the device sent one)
+	// Error is the device's error text with failed, or the relay's reason with unknown and not_connected.
+	Error string
+	// Code is set when the refusal came from an error frame or from the relay's own checks: unknown_resource,
+	// unknown_command, frame_too_large, or the device's error code.
+	Code string
+}
+
+// SendEdgeCommand delivers cmd to the endpoint's live connection and waits for the ack. It never queues: an
+// endpoint with no ready connection gets not_connected at once. The resource and command must be in the
+// connection's accepted capabilities; otherwise the answer is failed and nothing is sent. Run the Phase 1 authorize
+// check before calling this.
+func (s *Server) SendEdgeCommand(ctx context.Context, endpointID string, cmd EdgeCommand) EdgeCommandResult {
+	if strings.TrimSpace(cmd.ID) == "" {
+		cmd.ID = "cmd_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
+	ec := s.edgeTable().get(endpointID)
+	if ec == nil || !ec.isReady() {
+		log.Printf("relay: edge command %s to endpoint %s: not_connected", cmd.ID, endpointID)
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Error: "the endpoint is not connected"}
+	}
+	res := ec.sendCommand(ctx, cmd)
+	log.Printf("relay: edge command %s to endpoint %s resource %s %s: %s %s", cmd.ID, endpointID, cmd.Resource+cmd.ResourceID, cmd.Command, res.Status, res.Code)
+	return res
+}
+
+// EdgeConnected reports whether the endpoint has a connection that finished hello and welcome.
+func (s *Server) EdgeConnected(endpointID string) bool {
+	ec := s.edgeTable().get(endpointID)
+	return ec != nil && ec.isReady()
+}
+
+// CloseEdgeEndpoint sends close with reason to the endpoint's connection and drops it; it also forgets every cached
+// verify answer for the endpoint, so a revoked key must be verified again. It reports whether a connection was
+// closed.
+func (s *Server) CloseEdgeEndpoint(endpointID, reason string) bool {
+	t := s.edgeTable()
+	t.forgetEndpoint(endpointID)
+	ec := t.get(endpointID)
+	if ec == nil {
+		return false
+	}
+	log.Printf("relay: edge endpoint %s closed by the platform (%s)", endpointID, reason)
+	ec.closeWithReason(reason)
+	return true
+}
+
+// CloseAllEdge closes every edge connection with reason (server_shutdown on a graceful stop).
+func (s *Server) CloseAllEdge(reason string) {
+	var wg sync.WaitGroup
+	for _, ec := range s.edgeTable().all() {
+		wg.Add(1)
+		go func(ec *edgeConn) {
+			defer wg.Done()
+			ec.closeWithReason(reason)
+		}(ec)
+	}
+	wg.Wait()
+}
+
+// PushEdgeWelcome replaces the endpoint's accepted set and sends it a new welcome, for example after an admin
+// approved pending commands (spec section 3.3). It reports whether a ready connection got it.
+func (s *Server) PushEdgeWelcome(endpointID string, w EdgeWelcome) bool {
+	ec := s.edgeTable().get(endpointID)
+	if ec == nil || !ec.isReady() {
+		return false
+	}
+	return ec.applyWelcome(w) == nil
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Connection table and verify cache.
+
+type edgeTable struct {
+	mu    sync.RWMutex
+	conns map[string]*edgeConn // endpoint id -> its one connection
+	mcp   map[string]string    // mcp_server resource id -> endpoint id, for ready connections
+
+	cacheMu sync.Mutex
+	cache   map[[32]byte]edgeCacheEntry
+}
+
+type edgeCacheEntry struct {
+	id      EdgeIdentity
+	expires time.Time
+}
+
+func newEdgeTable() *edgeTable {
+	return &edgeTable{conns: map[string]*edgeConn{}, mcp: map[string]string{}, cache: map[[32]byte]edgeCacheEntry{}}
+}
+
+func (s *Server) edgeTable() *edgeTable {
+	s.edgeOnce.Do(func() {
+		if s.edge == nil {
+			s.edge = newEdgeTable()
+		}
+	})
+	return s.edge
+}
+
+func (t *edgeTable) get(endpointID string) *edgeConn {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.conns[endpointID]
+}
+
+func (t *edgeTable) all() []*edgeConn {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]*edgeConn, 0, len(t.conns))
+	for _, c := range t.conns {
+		out = append(out, c)
+	}
+	return out
+}
+
+// register makes ec the endpoint's connection and returns the one it replaced, if any. The new connection keeps the
+// old one's event budget, so reconnecting does not refill it.
+func (t *edgeTable) register(ec *edgeConn) *edgeConn {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	old := t.conns[ec.ep.EndpointID]
+	if old != nil {
+		ec.inheritLimits(old)
+		t.dropMCPLocked(ec.ep.EndpointID)
+	}
+	t.conns[ec.ep.EndpointID] = ec
+	return old
+}
+
+// unregister removes ec only while the table still holds it, and reports whether it did.
+func (t *edgeTable) unregister(ec *edgeConn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conns[ec.ep.EndpointID] != ec {
+		return false
+	}
+	delete(t.conns, ec.ep.EndpointID)
+	t.dropMCPLocked(ec.ep.EndpointID)
+	return true
+}
+
+func (t *edgeTable) dropMCPLocked(endpointID string) {
+	for rid, ep := range t.mcp {
+		if ep == endpointID {
+			delete(t.mcp, rid)
+		}
+	}
+}
+
+// indexMCP records ec's mcp_server resources, while the table still holds ec.
+func (t *edgeTable) indexMCP(ec *edgeConn, resources []EdgeResource) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conns[ec.ep.EndpointID] != ec {
+		return
+	}
+	t.dropMCPLocked(ec.ep.EndpointID)
+	for _, r := range resources {
+		if r.ResourceType == EdgeResourceMCPServer && r.ID != "" {
+			t.mcp[r.ID] = ec.ep.EndpointID
+		}
+	}
+}
+
+// mcpTarget finds the ready connection serving the mcp_server resource id.
+func (t *edgeTable) mcpTarget(resourceID string) (*edgeConn, string, bool) {
+	t.mu.RLock()
+	ep, ok := t.mcp[resourceID]
+	var ec *edgeConn
+	if ok {
+		ec = t.conns[ep]
+	}
+	t.mu.RUnlock()
+	if ec == nil || !ec.isReady() {
+		return nil, "", false
+	}
+	key, ok := ec.mcpResourceKey(resourceID)
+	return ec, key, ok
+}
+
+func edgeKeyHash(key string) [32]byte { return sha256.Sum256([]byte(key)) }
+
+func (t *edgeTable) cached(key string, now time.Time) (EdgeIdentity, bool) {
+	h := edgeKeyHash(key)
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	e, ok := t.cache[h]
+	if !ok {
+		return EdgeIdentity{}, false
+	}
+	if !now.Before(e.expires) {
+		delete(t.cache, h)
+		return EdgeIdentity{}, false
+	}
+	return e.id, true
+}
+
+func (t *edgeTable) remember(key string, id EdgeIdentity, now time.Time) {
+	ttl := EdgeVerifyCacheMaxTTL
+	if id.CacheTTLSeconds > 0 && time.Duration(id.CacheTTLSeconds)*time.Second < ttl {
+		ttl = time.Duration(id.CacheTTLSeconds) * time.Second
+	}
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if len(t.cache) >= edgeVerifyCacheMax {
+		for h, e := range t.cache {
+			if !now.Before(e.expires) {
+				delete(t.cache, h)
+			}
+		}
+		if len(t.cache) >= edgeVerifyCacheMax {
+			t.cache = map[[32]byte]edgeCacheEntry{}
+		}
+	}
+	t.cache[edgeKeyHash(key)] = edgeCacheEntry{id: id, expires: now.Add(ttl)}
+}
+
+func (t *edgeTable) forgetEndpoint(endpointID string) {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	for h, e := range t.cache {
+		if e.id.EndpointID == endpointID {
+			delete(t.cache, h)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Routes.
+
+// verifyEdgeKey authenticates a device connect: the key comes only from the Authorization header, a yes is cached
+// for at most 60 s, and a backend that cannot answer refuses the connect (fail closed).
+func (s *Server) verifyEdgeKey(r *http.Request) (EdgeIdentity, int, error) {
+	backend := s.Config.EdgeBackend
+	if backend == nil {
+		return EdgeIdentity{}, http.StatusServiceUnavailable, errors.New("no edge backend configured")
+	}
+	key, ok := bearerToken(r.Header.Get("Authorization"))
+	if !ok {
+		return EdgeIdentity{}, http.StatusUnauthorized, errAuthMissing
+	}
+	if !strings.HasPrefix(key, edgeKeyPrefix) || len(key) > edgeMaxKeyBytes {
+		return EdgeIdentity{}, http.StatusUnauthorized, errors.New("not an edge key")
+	}
+	t := s.edgeTable()
+	now := time.Now()
+	if id, ok := t.cached(key, now); ok {
+		return id, 0, nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), edgeBackendTimeout)
+	defer cancel()
+	id, err := backend.Verify(ctx, key)
+	if errors.Is(err, ErrEdgeInvalidKey) {
+		return EdgeIdentity{}, http.StatusUnauthorized, err
+	}
+	if err != nil {
+		return EdgeIdentity{}, http.StatusServiceUnavailable, fmt.Errorf("verify unavailable: %w", err)
+	}
+	if strings.TrimSpace(id.EndpointID) == "" || strings.TrimSpace(id.TenantID) == "" {
+		return EdgeIdentity{}, http.StatusServiceUnavailable, errors.New("verify answer has no endpoint or tenant")
+	}
+	if id.Status != "" && id.Status != "active" {
+		return EdgeIdentity{}, http.StatusUnauthorized, fmt.Errorf("endpoint status %q", id.Status)
+	}
+	t.remember(key, id, now)
+	return id, 0, nil
+}
+
+func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id, status, err := s.verifyEdgeKey(r)
+	if err != nil {
+		log.Printf("relay: edge connect refused from %s: %d (%v)", r.RemoteAddr, status, err)
+		if status == http.StatusUnauthorized {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="edge"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "edge service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ws, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	s.runEdgeSession(ws, id)
+}
+
+// handleEdgeEndpoint serves POST /relay/edge/endpoints/{id}/close {"reason":"revoked"|"rotated"} behind the relay
+// token: control calls it on revoke and rotate.
+func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, EdgeEndpointPrefix), "/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "close" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil || (len(strings.TrimSpace(string(raw))) > 0 && json.Unmarshal(raw, &body) != nil) {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason != EdgeCloseRevoked && reason != EdgeCloseRotated {
+		http.Error(w, "reason must be revoked or rotated", http.StatusBadRequest)
+		return
+	}
+	closed := s.CloseEdgeEndpoint(parts[0], reason)
+	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": parts[0], "closed": closed})
+}
+
+// forwardEdgeMCP serves the MCP forward route for an mcp_server resource of a connected endpoint (spec section 7):
+// the request goes over the endpoint's socket as an mcp_request frame naming the resource, and the mcp_response
+// status and body come back as today's forward answers. It reports false when resourceID is not such a resource.
+func (s *Server) forwardEdgeMCP(w http.ResponseWriter, r *http.Request, resourceID string) bool {
+	ec, key, ok := s.edgeTable().mcpTarget(resourceID)
+	if !ok {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, EdgeMaxFrameBytes+1))
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return true
+	}
+	if len(body) > EdgeMaxFrameBytes {
+		http.Error(w, "request too large for an edge frame (64 KB)", http.StatusRequestEntityTooLarge)
+		return true
+	}
+	if !json.Valid(body) {
+		http.Error(w, "body must be JSON", http.StatusBadRequest)
+		return true
+	}
+	reqID := uuid.NewString()
+	frame, err := json.Marshal(edgeMCPRequest{V: EdgeProtocolVersion, Type: "mcp_request", ID: reqID, Resource: key, Body: body})
+	if err != nil || len(frame) > EdgeMaxFrameBytes {
+		http.Error(w, "request too large for an edge frame (64 KB)", http.StatusRequestEntityTooLarge)
+		return true
+	}
+	respCh := ec.base.Mux.RegisterResponse(reqID)
+	if err := ec.base.Send(frame); err != nil {
+		ec.base.Mux.Cancel(reqID)
+		http.Error(w, "forward failed", http.StatusBadGateway)
+		return true
+	}
+	if wait := strings.TrimSpace(r.Header.Get("X-Relay-Async")); wait == "1" || strings.EqualFold(wait, "true") {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "forwarded", "id": reqID})
+		return true
+	}
+	resp, timedOut := ec.base.Mux.WaitResponse(respCh)
+	if timedOut {
+		ec.base.Mux.Cancel(reqID)
+		http.Error(w, "relay response timeout", http.StatusGatewayTimeout)
+		return true
+	}
+	if resp.Err != nil {
+		http.Error(w, "connector disconnected before it answered", http.StatusBadGateway)
+		return true
+	}
+	status, ok := forwardStatus(resp.Status)
+	if !ok {
+		log.Printf("relay: edge endpoint %s resource %s answered with invalid status %d", ec.ep.EndpointID, key, resp.Status)
+		http.Error(w, "connector answered with an invalid status", http.StatusBadGateway)
+		return true
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(resp.Body)
+	return true
+}
