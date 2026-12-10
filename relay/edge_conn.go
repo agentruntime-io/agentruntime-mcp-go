@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -36,6 +37,9 @@ const (
 	// sends the WebSocket close and drops the socket. Closing at once can make a client that sees the end of the
 	// stream in the same read lose the close frame (the edge-arduino host transport does), and then it reconnects.
 	edgeCloseGrace = time.Second
+	// edgeMCPReadSlack is read beyond the MCP frame limit, so a frame a little over it is answered (the caller gets
+	// 502) instead of closing the socket.
+	edgeMCPReadSlack = 4 * 1024
 )
 
 var (
@@ -50,6 +54,7 @@ type edgeWelcomeFrame struct {
 	EndpointID string              `json:"endpoint_id"`
 	Accepted   map[string][]string `json:"accepted"`
 	Pending    map[string][]string `json:"pending"`
+	Limits     EdgeLimits          `json:"limits"`
 }
 
 type edgeCommandFrame struct {
@@ -144,6 +149,12 @@ type edgeConn struct {
 	jobs chan func(context.Context)
 	done chan struct{} // closed when the read loop has ended
 
+	// mcpLimit is the largest mcp_request or mcp_response frame on this connection: EdgeMaxFrameBytes until a hello
+	// that asks for more is answered with a welcome accepting an mcp_server resource. Only the read loop raises it,
+	// and it raises the socket's read limit with it.
+	mcpLimit atomic.Int64
+	mcpSlots chan struct{} // MCP calls in flight (forwardEdgeMCP)
+
 	mu          sync.Mutex
 	ready       bool
 	online      bool
@@ -161,7 +172,9 @@ func newEdgeConn(s *Server, ws *websocket.Conn, id EdgeIdentity) *edgeConn {
 	base := &Conn{ID: uuid.NewString(), Kind: "edge", TenantID: id.TenantID, InstanceID: id.EndpointID, LastSeen: time.Now(), Mux: NewRequestMultiplexer(0)}
 	attachWebSocket(base, ws)
 	ec := &edgeConn{s: s, ws: ws, base: base, ep: ep, lim: newEdgeLimits(time.Now()), jobs: make(chan func(context.Context), edgeJobQueue), done: make(chan struct{}),
+		mcpSlots:  make(chan struct{}, s.edgeMCPConcurrency()),
 		resources: map[string]*edgeRes{}, byID: map[string]string{}, waiters: map[string][]chan EdgeCommandResult{}}
+	ec.mcpLimit.Store(EdgeMaxFrameBytes)
 	// Until the device's hello is answered, the verify answer's accepted resources are the ones known.
 	ec.setResources(id.Resources)
 	return ec
@@ -177,6 +190,30 @@ func (ec *edgeConn) isReady() bool {
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
 	return ec.ready && !ec.closed
+}
+
+func (ec *edgeConn) mcpFrameLimit() int { return int(ec.mcpLimit.Load()) }
+
+func (ec *edgeConn) acquireMCP() bool {
+	select {
+	case ec.mcpSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (ec *edgeConn) releaseMCP() { <-ec.mcpSlots }
+
+// setMCPLimit sets the MCP frame limit for this connection and the socket's read limit to match. Call it only from
+// the read loop: the WebSocket read limit is not safe to change from another goroutine.
+func (ec *edgeConn) setMCPLimit(limit int) {
+	ec.mcpLimit.Store(int64(limit))
+	readLimit := int64(edgeReadLimit)
+	if l := int64(limit) + edgeMCPReadSlack; l > readLimit {
+		readLimit = l
+	}
+	ec.ws.SetReadLimit(readLimit)
 }
 
 func (ec *edgeConn) mcpResourceKey(resourceID string) (string, bool) {
@@ -431,8 +468,7 @@ func (ec *edgeConn) handleFrame(mt int, data []byte, at time.Time) {
 		ec.sendError("unsupported_frame", "the protocol uses text frames only", "", "binary")
 		return
 	}
-	if len(data) > EdgeMaxFrameBytes {
-		ec.sendError("frame_too_large", "frames are at most 64 KB", "", "oversized")
+	if len(data) > EdgeMaxFrameBytes && !ec.largeMCPResponse(data) {
 		return
 	}
 	if err := checkJSONDepth(data, EdgeMaxJSONDepth); err != nil {
@@ -481,6 +517,31 @@ func (ec *edgeConn) handleFrame(mt int, data []byte, at time.Time) {
 	}
 }
 
+// largeMCPResponse decides about a frame over EdgeMaxFrameBytes: only an mcp_response within this connection's MCP
+// frame limit may be that large. Anything else is refused with frame_too_large; an mcp_response over the limit
+// also answers its waiting call with 502, so the caller does not wait out the timeout.
+func (ec *edgeConn) largeMCPResponse(data []byte) bool {
+	limit := ec.mcpFrameLimit()
+	var head struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &head)
+	if head.Type == "mcp_response" && len(data) <= limit {
+		return true
+	}
+	msg := fmt.Sprintf("frames are at most %d bytes", EdgeMaxFrameBytes)
+	if head.Type == "mcp_response" {
+		msg = fmt.Sprintf("mcp_response frames are at most %d bytes on this connection", limit)
+		if head.ID != "" {
+			body, _ := json.Marshal(map[string]any{"error": "response_too_large", "message": fmt.Sprintf("the MCP answer is over the %d-byte edge frame limit", limit)})
+			ec.base.Mux.CompleteWithStatus(head.ID, 502, body)
+		}
+	}
+	ec.sendError("frame_too_large", msg, head.ID, "oversized")
+	return false
+}
+
 func truncate(s string, n int) string {
 	if len(s) > n {
 		return s[:n]
@@ -522,6 +583,7 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.mu.Lock()
 	ec.fw = fw
 	ec.mu.Unlock()
+	ec.setMCPLimit(ec.negotiateMCPLimit(m["limits"], w))
 	if err := ec.applyWelcome(w); err != nil {
 		return
 	}
@@ -537,7 +599,30 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	}
 }
 
-// applyWelcome installs the accepted resources, sends welcome and marks the connection ready.
+// negotiateMCPLimit is the MCP frame limit for a connection after hello: the configured limit, at most what the
+// client said it takes in hello's limits.mcp_frame_bytes, and only when the welcome accepts an mcp_server resource.
+// A client that says nothing (every device, and ar connect before it learned limits) keeps EdgeMaxFrameBytes, so
+// it is never sent a frame larger than it expects.
+func (ec *edgeConn) negotiateMCPLimit(raw json.RawMessage, w EdgeWelcome) int {
+	var asked EdgeLimits
+	if absentJSON(raw) || json.Unmarshal(raw, &asked) != nil || asked.MCPFrameBytes <= EdgeMaxFrameBytes {
+		return EdgeMaxFrameBytes
+	}
+	serves := false
+	for _, r := range w.Resources {
+		if r.ResourceType == EdgeResourceMCPServer {
+			serves = true
+			break
+		}
+	}
+	if !serves {
+		return EdgeMaxFrameBytes
+	}
+	return min(asked.MCPFrameBytes, ec.s.edgeMCPFrameBytes())
+}
+
+// applyWelcome installs the accepted resources, sends welcome and marks the connection ready. The welcome's
+// limits are this connection's: a welcome pushed later keeps the MCP frame limit set at hello.
 func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 	ec.setResources(w.Resources)
 	pending := map[string][]string{}
@@ -555,7 +640,8 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 		accepted[key] = names
 	}
 	ec.mu.Unlock()
-	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Accepted: accepted, Pending: pending}
+	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Accepted: accepted, Pending: pending,
+		Limits: EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit()}}
 	if err := ec.base.Send(mustJSON(frame)); err != nil {
 		return err
 	}
