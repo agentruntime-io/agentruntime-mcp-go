@@ -258,6 +258,7 @@ func (s *Server) runEdgeSession(ws *websocket.Conn, id EdgeIdentity) {
 		log.Printf("relay: edge endpoint %s reconnected; closing the previous session (replaced)", ec.ep.EndpointID)
 		go old.closeWithReason(EdgeCloseReplaced)
 	}
+	s.edgeClaim(ec)
 	log.Printf("relay: edge endpoint %s connected (tenant=%s)", ec.ep.EndpointID, ec.ep.TenantID)
 	go ec.runJobs()
 	pingEvery, staleAfter, helloWait := s.edgeTiming()
@@ -279,6 +280,9 @@ func (s *Server) runEdgeSession(ws *websocket.Conn, id EdgeIdentity) {
 	close(stopPing)
 	ec.markClosed()
 	owned := t.unregister(ec)
+	if owned {
+		s.edgeRelease(ec)
+	}
 	ec.base.Close()
 	ec.mu.Lock()
 	wasOnline := ec.online
@@ -671,6 +675,7 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 	ec.ready = true
 	ec.mu.Unlock()
 	ec.s.edgeTable().indexMCP(ec, w.Resources)
+	ec.s.edgePublishMCP(ec, w.Resources)
 	// Desired states after the welcome, one frame each, in key order.
 	keys := make([]string, 0, len(w.Desired))
 	for k := range w.Desired {

@@ -311,7 +311,10 @@ func (s *Server) SendEdgeCommand(ctx context.Context, endpointID string, cmd Edg
 		cmd.ID = "cmd_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
 	ec := s.edgeTable().get(endpointID)
-	if ec == nil || !ec.isReady() {
+	if ec == nil {
+		return s.remoteEdgeCommand(ctx, endpointID, cmd) // another router task may hold it (edge_registry.go)
+	}
+	if !ec.isReady() {
 		log.Printf("relay: edge command %s to endpoint %s: not_connected", cmd.ID, endpointID)
 		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Error: "the endpoint is not connected"}
 	}
@@ -323,7 +326,10 @@ func (s *Server) SendEdgeCommand(ctx context.Context, endpointID string, cmd Edg
 // EdgeConnected reports whether the endpoint has a connection that finished hello and welcome.
 func (s *Server) EdgeConnected(endpointID string) bool {
 	ec := s.edgeTable().get(endpointID)
-	return ec != nil && ec.isReady()
+	if ec == nil {
+		return s.remoteEdgeConnected(endpointID)
+	}
+	return ec.isReady()
 }
 
 // CloseEdgeEndpoint sends close with reason to the endpoint's connection and drops it; it also forgets every cached
@@ -334,7 +340,7 @@ func (s *Server) CloseEdgeEndpoint(endpointID, reason string) bool {
 	t.forgetEndpoint(endpointID)
 	ec := t.get(endpointID)
 	if ec == nil {
-		return false
+		return s.remoteEdgeClose(endpointID, reason)
 	}
 	log.Printf("relay: edge endpoint %s closed by the platform (%s)", endpointID, reason)
 	ec.closeWithReason(reason)
@@ -358,7 +364,10 @@ func (s *Server) CloseAllEdge(reason string) {
 // approved pending commands (spec section 3.3). It reports whether a ready connection got it.
 func (s *Server) PushEdgeWelcome(endpointID string, w EdgeWelcome) bool {
 	ec := s.edgeTable().get(endpointID)
-	if ec == nil || !ec.isReady() {
+	if ec == nil {
+		return s.remoteEdgePushWelcome(endpointID, w)
+	}
+	if !ec.isReady() {
 		return false
 	}
 	return ec.applyWelcome(w) == nil
@@ -369,7 +378,10 @@ func (s *Server) PushEdgeWelcome(endpointID string, w EdgeWelcome) bool {
 // among its accepted ones, or the frame would be over 64 KB.
 func (s *Server) SendEdgeDesired(endpointID, resourceID string, state json.RawMessage) bool {
 	ec := s.edgeTable().get(endpointID)
-	if ec == nil || !ec.isReady() {
+	if ec == nil {
+		return s.remoteEdgeDesired(endpointID, "", resourceID, state) // another router task may hold it
+	}
+	if !ec.isReady() {
 		return false
 	}
 	ec.mu.Lock()
@@ -731,8 +743,12 @@ func (s *Server) handleEdgeResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sent := false
-	if ec := s.edgeTable().get(endpointID); ec != nil && ec.ep.TenantID == strings.TrimSpace(body.TenantID) {
-		sent = s.SendEdgeDesired(endpointID, resourceID, body.State)
+	if ec := s.edgeTable().get(endpointID); ec != nil {
+		if ec.ep.TenantID == strings.TrimSpace(body.TenantID) {
+			sent = s.SendEdgeDesired(endpointID, resourceID, body.State)
+		}
+	} else {
+		sent = s.remoteEdgeDesired(endpointID, strings.TrimSpace(body.TenantID), resourceID, body.State) // edge_registry.go
 	}
 	log.Printf("relay: edge endpoint %s resource %s: desired state from the platform (sent=%v)", endpointID, resourceID, sent)
 	writeJSON(w, http.StatusOK, map[string]any{"resource_id": resourceID, "sent": sent})
@@ -744,7 +760,7 @@ func (s *Server) handleEdgeResource(w http.ResponseWriter, r *http.Request) {
 func (s *Server) forwardEdgeMCP(w http.ResponseWriter, r *http.Request, resourceID string) bool {
 	ec, key, ok := s.edgeTable().mcpTarget(resourceID)
 	if !ok {
-		return false
+		return s.forwardEdgeMCPRemote(w, r, resourceID)
 	}
 	limit := ec.mcpFrameLimit()
 	tooLarge := fmt.Sprintf("request too large for an edge frame (%d bytes on this connection)", limit)
