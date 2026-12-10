@@ -72,6 +72,7 @@ func forwardMCP(t *testing.T, ts *httptest.Server, resourceID, body string) (int
 type mcpResponder struct {
 	ws          *websocket.Conn
 	mu          sync.Mutex
+	wmu         sync.Mutex // one writer at a time on ws (the answering goroutines and the test)
 	answerBytes int
 	hold        chan struct{}
 	requests    chan map[string]any
@@ -80,7 +81,6 @@ type mcpResponder struct {
 
 func startResponder(ws *websocket.Conn, answerBytes int) *mcpResponder {
 	r := &mcpResponder{ws: ws, answerBytes: answerBytes, requests: make(chan map[string]any, 16), frames: make(chan map[string]any, 16)}
-	var wmu sync.Mutex
 	go func() {
 		for {
 			_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -106,13 +106,18 @@ func startResponder(ws *websocket.Conn, answerBytes int) *mcpResponder {
 				}
 				resp, _ := json.Marshal(map[string]any{"v": 1, "type": "mcp_response", "id": m["id"], "status": 200,
 					"body": map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"blob": strings.Repeat("y", n)}}})
-				wmu.Lock()
-				_ = ws.WriteMessage(websocket.TextMessage, resp)
-				wmu.Unlock()
+				_ = r.write(resp)
 			}()
 		}
 	}()
 	return r
+}
+
+// write sends a frame on the responder's socket, never at the same time as an answer.
+func (r *mcpResponder) write(data []byte) error {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	return r.ws.WriteMessage(websocket.TextMessage, data)
 }
 
 func (r *mcpResponder) set(answerBytes int, hold chan struct{}) {
@@ -170,7 +175,7 @@ func TestEdgeMCPFrameLimitIsNegotiatedAndChecked(t *testing.T) {
 	}
 	// Device frames stay at 64 KB on the same connection.
 	big := fmt.Sprintf(`{"v":1,"type":"event","resource":"sensor","event":"tick","key":"k1","payload":{"pad":%q}}`, strings.Repeat("p", 70*1024))
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(big)); err != nil {
+	if err := r.write([]byte(big)); err != nil {
 		t.Fatal(err)
 	}
 	select {
