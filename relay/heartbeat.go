@@ -85,23 +85,22 @@ func (h *Hub) sweepStale(onMCPOffline, onHarnessOffline func(*Conn, string)) {
 		delete(h.mcp, item.id)
 	}
 	for _, item := range staleHarness {
-		if c, ok := h.harness[item.id]; ok {
-			if c.TenantID != "" && c.UserID != "" {
-				delete(h.harnessByUser, c.TenantID+"#"+c.UserID)
-			}
-		}
-		delete(h.harness, item.id)
+		h.removeHarnessLocked(item.id)
 	}
 	h.mu.Unlock()
 
+	// Closing the socket ends the session's read loop. Its cleanup then finds the hub entry already gone, so the
+	// offline notice below is the only one sent for this session.
 	for _, item := range staleMCP {
 		log.Printf("relay: evicting stale MCP instance %s", item.id)
+		item.conn.Close()
 		if onMCPOffline != nil {
 			onMCPOffline(item.conn, "heartbeat_timeout")
 		}
 	}
 	for _, item := range staleHarness {
 		log.Printf("relay: evicting stale harness worker %s", item.id)
+		item.conn.Close()
 		if onHarnessOffline != nil {
 			onHarnessOffline(item.conn, "heartbeat_timeout")
 		}

@@ -240,17 +240,9 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 		UserID:     userID,
 
 		Mux:        NewRequestMultiplexer(0),
-
-		Send: func(b []byte) error {
-
-			return ws.WriteMessage(websocket.TextMessage, b)
-
-		},
-
 	}
-
+	attachWebSocket(conn, ws)
 	s.Hub.RegisterMCP(instanceID, conn)
-
 	if s.Config.ControlCallback != nil {
 
 		if url := s.instanceCanonicalURL(instanceID); url != "" {
@@ -264,21 +256,14 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
-
-		s.Hub.UnregisterMCP(instanceID)
-
-		if s.Config.ControlCallback != nil {
-
+		// Only the session the hub still holds reports the instance offline: one a reconnect replaced, or one the
+		// heartbeat already evicted (and reported), must not.
+		if s.Hub.UnregisterMCPConn(instanceID, conn) && s.Config.ControlCallback != nil {
 			cb := s.Config.ControlCallback
-
 			go cb.NotifyInstanceDisconnected(context.Background(), instanceID, tenantID, "disconnect")
-
 		}
-
-		_ = ws.Close()
-
+		conn.Close()
 	}()
-
 
 
 	log.Printf("relay: MCP instance %s connected (tenant=%s)", instanceID, tenantID)
@@ -345,8 +330,7 @@ func (s *Server) dispatchMCPInbound(conn *Conn, msg []byte) {
 
 		if conn != nil && conn.Mux != nil && frame.ID != "" {
 
-			conn.Mux.Complete(frame.ID, frame.Body)
-
+			conn.Mux.CompleteWithStatus(frame.ID, frame.Status, frame.Body)
 		}
 
 	}
@@ -406,15 +390,8 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 		Provider: provider,
 
 		Tier:     tier,
-
-		Send: func(b []byte) error {
-
-			return ws.WriteMessage(websocket.TextMessage, b)
-
-		},
-
 	}
-
+	attachWebSocket(conn, ws)
 	if tier != "" {
 
 		conn.Tier = tier
@@ -432,13 +409,9 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
-
-		s.Hub.UnregisterHarness(workerID)
-
-		_ = ws.Close()
-
+		s.Hub.UnregisterHarnessConn(workerID, conn)
+		conn.Close()
 	}()
-
 
 
 	log.Printf("relay: harness worker %s connected (tenant=%s user=%s tier=%s)", workerID, tenantID, userID, tier)
@@ -582,15 +555,11 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqID := uuid.NewString()
-
-	if conn.Mux == nil {
-
-		conn.Mux = NewRequestMultiplexer(0)
-
+	if conn.Mux == nil { // RegisterMCP always sets one
+		http.Error(w, "connector not connected", http.StatusServiceUnavailable)
+		return
 	}
-
-	respCh := conn.Mux.Register(reqID)
-
+	respCh := conn.Mux.RegisterResponse(reqID)
 	frame := map[string]any{
 
 		"type": "mcp_request",
@@ -631,24 +600,37 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 
 
 
-	respBody, ok := conn.Mux.Wait(respCh)
-
-	if !ok {
-
+	resp, timedOut := conn.Mux.WaitResponse(respCh)
+	if timedOut {
 		conn.Mux.Cancel(reqID)
-
 		http.Error(w, "relay response timeout", http.StatusGatewayTimeout)
-
 		return
-
 	}
-
+	if resp.Err != nil {
+		http.Error(w, "connector disconnected before it answered", http.StatusBadGateway)
+		return
+	}
+	status, ok := forwardStatus(resp.Status)
+	if !ok {
+		log.Printf("relay: MCP instance %s answered with invalid status %d", instanceID, resp.Status)
+		http.Error(w, "connector answered with an invalid status", http.StatusBadGateway)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(resp.Body)
+}
 
-	w.WriteHeader(http.StatusOK)
-
-	_, _ = w.Write(respBody)
-
+// forwardStatus is the HTTP status to answer with for the status an mcp_response frame carried: 200 when the
+// connector sent none, the connector's own when it is a final status (200-599), and not ok otherwise.
+func forwardStatus(status int) (int, bool) {
+	if status == 0 {
+		return http.StatusOK, true
+	}
+	if status < 200 || status > 599 {
+		return 0, false
+	}
+	return status, true
 }
 
 

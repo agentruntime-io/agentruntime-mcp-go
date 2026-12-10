@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,25 @@ type Conn struct {
 	Send          func([]byte) error
 	LastSeen      time.Time
 	Mux           *RequestMultiplexer
+
+	closeOnce sync.Once
+	closer    func() error // closes the socket; set by the server for live WebSocket sessions
+}
+
+// Close closes the connection's socket, when it has one, and wakes every request still waiting on it with
+// ErrConnClosed. It is safe to call more than once and from any goroutine; only the first call acts.
+func (c *Conn) Close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		if c.Mux != nil {
+			c.Mux.FailAll(ErrConnClosed)
+		}
+		if c.closer != nil {
+			_ = c.closer()
+		}
+	})
 }
 
 // Hub tracks live relay connections keyed by instance_id or worker_id.
@@ -52,14 +72,26 @@ func (h *Hub) RegisterMCP(instanceID string, c *Conn) {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	c.InstanceID = instanceID
 	c.Kind = "mcp"
 	c.LastSeen = time.Now()
 	if c.Mux == nil {
 		c.Mux = NewRequestMultiplexer(0)
 	}
+	old := h.mcp[instanceID]
 	h.mcp[instanceID] = c
+	h.mu.Unlock()
+	closeReplaced("MCP instance", instanceID, old, c)
+}
+
+// closeReplaced closes the session a reconnect with the same id displaced. Its read loop then ends, and its
+// cleanup leaves the hub alone because the hub no longer holds it.
+func closeReplaced(kind, id string, old, c *Conn) {
+	if old == nil || old == c {
+		return
+	}
+	log.Printf("relay: %s %s reconnected; closing the previous session", kind, id)
+	old.Close()
 }
 
 func (h *Hub) RegisterHarness(workerID string, c *Conn) {
@@ -70,12 +102,14 @@ func (h *Hub) RegisterHarness(workerID string, c *Conn) {
 	c.WorkerID = workerID
 	c.Kind = "harness"
 	c.LastSeen = time.Now()
+	old := h.harness[workerID]
 	h.harness[workerID] = c
 	if c.TenantID != "" && c.UserID != "" && strings.EqualFold(c.Tier, "heavy") {
 		h.harnessByUser[c.TenantID+"#"+c.UserID] = workerID
 	}
 	fn := h.onWorkerOnline
 	h.mu.Unlock()
+	closeReplaced("harness worker", workerID, old, c)
 	if fn != nil {
 		fn(workerID, c.TenantID, c.UserID)
 	}
@@ -117,12 +151,42 @@ func (h *Hub) UnregisterMCP(instanceID string) {
 	delete(h.mcp, instanceID)
 }
 
+// UnregisterMCPConn removes instanceID only while the hub still holds c for it, so a session that a reconnect
+// replaced cannot remove its successor. It reports whether it removed anything.
+func (h *Hub) UnregisterMCPConn(instanceID string, c *Conn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cur, ok := h.mcp[instanceID]; !ok || cur != c {
+		return false
+	}
+	delete(h.mcp, instanceID)
+	return true
+}
+
 func (h *Hub) UnregisterHarness(workerID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if c, ok := h.harness[workerID]; ok {
-		if c.TenantID != "" && c.UserID != "" {
-			delete(h.harnessByUser, c.TenantID+"#"+c.UserID)
+	h.removeHarnessLocked(workerID)
+}
+
+// UnregisterHarnessConn removes workerID only while the hub still holds c for it. It reports whether it removed
+// anything.
+func (h *Hub) UnregisterHarnessConn(workerID string, c *Conn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cur, ok := h.harness[workerID]; !ok || cur != c {
+		return false
+	}
+	h.removeHarnessLocked(workerID)
+	return true
+}
+
+// removeHarnessLocked drops workerID and its per-user entry, the latter only while it still names this worker.
+func (h *Hub) removeHarnessLocked(workerID string) {
+	if c, ok := h.harness[workerID]; ok && c != nil && c.TenantID != "" && c.UserID != "" {
+		key := c.TenantID + "#" + c.UserID
+		if h.harnessByUser[key] == workerID {
+			delete(h.harnessByUser, key)
 		}
 	}
 	delete(h.harness, workerID)
