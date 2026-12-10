@@ -20,6 +20,8 @@ import (
 
 	"sync"
 
+	"time"
+
 
 
 	"github.com/google/uuid"
@@ -68,6 +70,9 @@ type ServerConfig struct {
 
 	ControlCallback      *ControlCallback
 
+	// EdgeBackend verifies device keys and takes announcements, connectivity, events and state for the Edge
+	// connect route (edge.go). Without one, every device connect answers 503.
+	EdgeBackend EdgeBackend
 }
 
 
@@ -82,6 +87,10 @@ type Server struct {
 
 	heartbeatOnce sync.Once
 
+	edgeOnce sync.Once
+	edge     *edgeTable
+	// Edge timings; zero means the defaults (ping every 30 s, evict after 90 s of silence, hello within 30 s).
+	edgePing, edgeStale, edgeHelloWait time.Duration
 }
 
 
@@ -104,7 +113,8 @@ func NewServer(cfg ServerConfig) *Server {
 
 // RegisterRoutes mounts every relay route behind authentication. Register new relay routes here and nowhere
 // else, so none can be reachable without credentials. The relay token guards every route; harness connect also
-// takes a user token when UserVerifier is set.
+// takes a user token when UserVerifier is set; Edge device connect takes only a device key that EdgeBackend
+// verifies (never the relay token).
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	s.startHeartbeat()
@@ -130,6 +140,12 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc(HarnessWorkerPrefix, s.requireAuth(s.handleHarnessRun))
 
 	mux.HandleFunc(HarnessPickPath, s.requireAuth(s.handleHarnessPick))
+
+	if s.Config.EdgeBackend == nil {
+		log.Printf("relay: no Edge backend configured; device connects will answer 503")
+	}
+	mux.HandleFunc(EdgeConnectPath, s.handleEdgeConnect)
+	mux.HandleFunc(EdgeEndpointPrefix, s.requireAuth(s.handleEdgeEndpoint))
 
 }
 
@@ -537,6 +553,10 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 	conn, ok := s.Hub.GetMCP(instanceID)
 
 	if !ok {
+		// Not a self-hosted instance: it may be an mcp_server resource of a connected Edge endpoint (ar connect).
+		if s.forwardEdgeMCP(w, r, instanceID) {
+			return
+		}
 
 		http.Error(w, "connector not connected", http.StatusServiceUnavailable)
 
