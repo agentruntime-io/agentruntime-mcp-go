@@ -275,7 +275,7 @@ func TestUserJWTFromEnv(t *testing.T) {
 		{"all set", "https://auth.test/realms/r/", "https://mcp.test", "https://auth.test/realms/r/protocol/openid-connect/certs", true},
 		{"issuer only", "https://auth.test/realms/r", "", "", false},
 		{"no audience", "https://auth.test/realms/r", "", "https://auth.test/certs", false},
-		{"no jwks url", "https://auth.test/realms/r", "https://mcp.test", "", false},
+		{"no jwks url: found by discovery", "https://auth.test/realms/r", "https://mcp.test", "", true},
 		{"blank values", "  ", "  ", "  ", false},
 	}
 	for _, tc := range cases {

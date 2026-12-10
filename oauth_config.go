@@ -8,8 +8,9 @@ import (
 // OAuthConfig holds optional MCP OAuth 2.1 resource-server settings.
 // When Enabled() is false, OAuth middleware is a no-op (PAT-only behavior).
 type OAuthConfig struct {
-	ResourceURL           string
-	Issuer                string
+	ResourceURL string
+	Issuer      string
+	// JWKSURL is optional: when empty, the key set comes from jwks_uri in the issuer's OIDC discovery document.
 	JWKSURL               string
 	Audience              string
 	RequiredScopes        []string
@@ -30,6 +31,22 @@ const (
 	envOAuthResourceDocs         = "AGENTRUNTIME_OAUTH_RESOURCE_DOCUMENTATION"
 	envOAuthRequireAuthOnConnect = "AGENTRUNTIME_OAUTH_REQUIRE_AUTH_ON_CONNECT"
 )
+
+const (
+	envClaimsNamespace = "CLAIMS_NAMESPACE"
+	// defaultClaimsNamespace is authd's default prefix for the claims its claims hook adds
+	// ("{namespace}/user_id", "{namespace}/tenant_ids", "{namespace}/default_tenant").
+	defaultClaimsNamespace = "agentruntime.io"
+)
+
+// ClaimsNamespaceFromEnv returns the prefix of the platform claims in access tokens: CLAIMS_NAMESPACE, or
+// agentruntime.io when unset. It must equal the namespace authd is configured with.
+func ClaimsNamespaceFromEnv() string {
+	if ns := strings.Trim(strings.TrimSpace(os.Getenv(envClaimsNamespace)), "/"); ns != "" {
+		return ns
+	}
+	return defaultClaimsNamespace
+}
 
 // OAuthConfigFromEnv loads MCP OAuth settings from environment variables.
 func OAuthConfigFromEnv() OAuthConfig {
@@ -73,11 +90,10 @@ func envTruthy(raw string) bool {
 	}
 }
 
-// Enabled reports whether OAuth resource-server mode is configured.
+// Enabled reports whether OAuth resource-server mode is configured: a resource URL, an issuer and an audience.
 func (c OAuthConfig) Enabled() bool {
 	return strings.TrimSpace(c.ResourceURL) != "" &&
 		strings.TrimSpace(c.Issuer) != "" &&
-		strings.TrimSpace(c.JWKSURL) != "" &&
 		strings.TrimSpace(c.Audience) != ""
 }
 

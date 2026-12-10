@@ -2,6 +2,7 @@ package agentruntimemcp
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -226,5 +227,29 @@ func TestOAuthMiddleware_requireAuthOnConnectProbes(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodOptions, "/mcp", nil))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("OPTIONS: status=%d, preflight must pass through", rec.Code)
+	}
+}
+
+func TestOAuthProtectedResource_advertisesConfiguredIssuerWithoutJWKSURL(t *testing.T) {
+	t.Setenv("AGENTRUNTIME_MCP_RESOURCE_URL", "https://mcp.agentruntime.io")
+	t.Setenv("AGENTRUNTIME_OAUTH_ISSUER", "https://id.agentruntime.io/d/ar-users/")
+	t.Setenv("AGENTRUNTIME_OAUTH_JWKS_URL", "")
+	t.Setenv("AGENTRUNTIME_OAUTH_AUTHORIZATION_SERVER", "")
+	t.Setenv("AGENTRUNTIME_OAUTH_AUDIENCE", "")
+	cfg := OAuthConfigFromEnv()
+	if !cfg.Enabled() {
+		t.Fatal("resource, issuer and audience are enough: the JWKS URL comes from discovery")
+	}
+	rec := httptest.NewRecorder()
+	OAuthProtectedResourceHandler(cfg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, OAuthProtectedResourcePath, nil))
+	var got struct {
+		Resource string   `json:"resource"`
+		Servers  []string `json:"authorization_servers"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Resource != "https://mcp.agentruntime.io" || len(got.Servers) != 1 || got.Servers[0] != "https://id.agentruntime.io/d/ar-users" {
+		t.Fatalf("metadata = %+v", got)
 	}
 }

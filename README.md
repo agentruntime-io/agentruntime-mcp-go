@@ -138,3 +138,9 @@ Details: [toolorg/README.md](./toolorg/README.md).
 ## Releasing
 
 See [`../RELEASE.md`](../RELEASE.md) (Go section): lightweight Git tags (`git tag v0.3.2`), then `go get github.com/agentruntime-io/agentruntime-mcp-go@v0.3.2` in connectors — [`connectors/go-connectors/README.md`](../../connectors/go-connectors/README.md).
+
+## Sign-in issuer settings (OAuth resource server)
+
+- `AGENTRUNTIME_MCP_RESOURCE_URL`, `AGENTRUNTIME_OAUTH_ISSUER` and `AGENTRUNTIME_OAUTH_AUDIENCE` (defaults to the resource URL) turn on OAuth. The issuer is advertised in the protected-resource metadata unless `AGENTRUNTIME_OAUTH_AUTHORIZATION_SERVER` overrides it.
+- `AGENTRUNTIME_OAUTH_JWKS_URL` is optional. When unset, the key set is read from `jwks_uri` in `<issuer>/.well-known/openid-configuration` (the document must name the same issuer). The same applies to `RELAY_USER_JWT_JWKS_URL`.
+- `CLAIMS_NAMESPACE` (default `agentruntime.io`) is the prefix of the platform claims `user_id`, `tenant_ids` and `default_tenant` (`agentruntime.io/user_id`, ...). It must equal the namespace the issuer is configured with. Bare claim names are still read when the namespaced one is absent.

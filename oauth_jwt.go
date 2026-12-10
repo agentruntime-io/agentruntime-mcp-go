@@ -19,7 +19,7 @@ import (
 type jwtVerifier struct {
 	issuer   string
 	audience string
-	jwksURL  string
+	jwksURL  string // empty until resolved through discovery when no URL is configured
 
 	httpClient *http.Client
 	mu         sync.Mutex
@@ -41,7 +41,8 @@ func newJWTVerifier(issuer, audience, jwksURL string) *jwtVerifier {
 	issuer = strings.TrimSpace(issuer)
 	audience = strings.TrimSpace(audience)
 	jwksURL = strings.TrimSpace(jwksURL)
-	if issuer == "" || audience == "" || jwksURL == "" {
+	// jwksURL may be empty: the key set is then found through OIDC discovery on the issuer.
+	if issuer == "" || audience == "" {
 		return nil
 	}
 	return &jwtVerifier{
@@ -116,7 +117,11 @@ func (v *jwtVerifier) refreshKeys(ctx context.Context) (map[string]any, error) {
 	}
 	v.mu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
+	jwksURL, err := v.resolveJWKSURL(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +160,58 @@ func (v *jwtVerifier) refreshKeys(ctx context.Context) (map[string]any, error) {
 	v.cachedAt = time.Now()
 	v.mu.Unlock()
 	return keys, nil
+}
+
+// resolveJWKSURL returns the configured JWKS URL, or reads jwks_uri from the issuer's OIDC discovery document
+// (<issuer>/.well-known/openid-configuration) the first time it is needed. A failed discovery is not remembered,
+// so the next verification tries again.
+func (v *jwtVerifier) resolveJWKSURL(ctx context.Context) (string, error) {
+	v.mu.Lock()
+	url := v.jwksURL
+	v.mu.Unlock()
+	if url != "" {
+		return url, nil
+	}
+	url, err := discoverJWKSURL(ctx, v.httpClient, v.issuer)
+	if err != nil {
+		return "", err
+	}
+	v.mu.Lock()
+	v.jwksURL = url
+	v.mu.Unlock()
+	return url, nil
+}
+
+// discoverJWKSURL reads jwks_uri from the issuer's discovery document, which must name that same issuer.
+func discoverJWKSURL(ctx context.Context, client *http.Client, issuer string) (string, error) {
+	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, issuer+"/.well-known/openid-configuration", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("oidc discovery: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("oidc discovery: %s answered %d", issuer, resp.StatusCode)
+	}
+	var doc struct {
+		Issuer  string `json:"issuer"`
+		JWKSURI string `json:"jwks_uri"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+		return "", fmt.Errorf("oidc discovery: %w", err)
+	}
+	if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != issuer {
+		return "", fmt.Errorf("oidc discovery: document names issuer %q, want %q", doc.Issuer, issuer)
+	}
+	if strings.TrimSpace(doc.JWKSURI) == "" {
+		return "", fmt.Errorf("oidc discovery: %s has no jwks_uri", issuer)
+	}
+	return strings.TrimSpace(doc.JWKSURI), nil
 }
 
 func rsaPublicKeyFromJWKS(nB64, eB64 string) (*rsa.PublicKey, error) {
