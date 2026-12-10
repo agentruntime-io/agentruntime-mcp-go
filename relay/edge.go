@@ -613,7 +613,7 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s.runEdgeSession(ws, id)
+	s.runEdgeSession(newWSEdgeWire(ws), id)
 }
 
 // handleEdgeEndpoint serves the relay-token routes about one endpoint, both called by control:

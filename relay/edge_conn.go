@@ -20,7 +20,6 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
 )
 
 // edgeReadLimit is the largest frame read at all. Frames above EdgeMaxFrameBytes and up to this size are answered
@@ -150,7 +149,7 @@ func (l *edgeLimits) takeState(resource string, at time.Time) bool {
 
 type edgeConn struct {
 	s    *Server
-	ws   *websocket.Conn
+	wire EdgeWire
 	base *Conn
 	ep   EdgeEndpoint
 	lim  *edgeLimits
@@ -176,11 +175,11 @@ type edgeConn struct {
 	rechecked   map[string]bool // ids of the last welcome.recheck
 }
 
-func newEdgeConn(s *Server, ws *websocket.Conn, id EdgeIdentity) *edgeConn {
+func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
 	ep := EdgeEndpoint{TenantID: id.TenantID, EndpointID: id.EndpointID, ProjectID: id.ProjectID}
 	base := &Conn{ID: uuid.NewString(), Kind: "edge", TenantID: id.TenantID, InstanceID: id.EndpointID, LastSeen: time.Now(), Mux: NewRequestMultiplexer(0)}
-	attachWebSocket(base, ws)
-	ec := &edgeConn{s: s, ws: ws, base: base, ep: ep, lim: newEdgeLimits(time.Now()), jobs: make(chan func(context.Context), edgeJobQueue), done: make(chan struct{}),
+	attachEdgeWire(base, wire)
+	ec := &edgeConn{s: s, wire: wire, base: base, ep: ep, lim: newEdgeLimits(time.Now()), jobs: make(chan func(context.Context), edgeJobQueue), done: make(chan struct{}),
 		mcpSlots:  make(chan struct{}, s.edgeMCPConcurrency()),
 		resources: map[string]*edgeRes{}, byID: map[string]string{}, waiters: map[string][]chan EdgeCommandResult{}}
 	ec.mcpLimit.Store(EdgeMaxFrameBytes)
@@ -215,14 +214,14 @@ func (ec *edgeConn) acquireMCP() bool {
 func (ec *edgeConn) releaseMCP() { <-ec.mcpSlots }
 
 // setMCPLimit sets the MCP frame limit for this connection and the socket's read limit to match. Call it only from
-// the read loop: the WebSocket read limit is not safe to change from another goroutine.
+// the read loop: the wire's read limit is not safe to change from another goroutine.
 func (ec *edgeConn) setMCPLimit(limit int) {
 	ec.mcpLimit.Store(int64(limit))
 	readLimit := int64(edgeReadLimit)
 	if l := int64(limit) + edgeMCPReadSlack; l > readLimit {
 		readLimit = l
 	}
-	ec.ws.SetReadLimit(readLimit)
+	ec.wire.SetReadLimit(readLimit)
 }
 
 func (ec *edgeConn) mcpResourceKey(resourceID string) (string, bool) {
@@ -250,9 +249,9 @@ func (s *Server) edgeTiming() (ping, stale, hello time.Duration) {
 	return
 }
 
-// runEdgeSession serves one verified device socket until it ends.
-func (s *Server) runEdgeSession(ws *websocket.Conn, id EdgeIdentity) {
-	ec := newEdgeConn(s, ws, id)
+// runEdgeSession serves one verified device connection until it ends.
+func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
+	ec := newEdgeConn(s, wire, id)
 	t := s.edgeTable()
 	if old := t.register(ec); old != nil && old != ec {
 		log.Printf("relay: edge endpoint %s reconnected; closing the previous session (replaced)", ec.ep.EndpointID)
@@ -263,7 +262,9 @@ func (s *Server) runEdgeSession(ws *websocket.Conn, id EdgeIdentity) {
 	go ec.runJobs()
 	pingEvery, staleAfter, helloWait := s.edgeTiming()
 	stopPing := make(chan struct{})
-	go ec.pinger(pingEvery, stopPing)
+	if !wire.OwnsKeepalive() {
+		go ec.pinger(pingEvery, stopPing)
+	}
 	helloTimer := time.AfterFunc(helloWait, func() {
 		if ec.isReady() {
 			return
@@ -296,12 +297,16 @@ func (s *Server) runEdgeSession(ws *websocket.Conn, id EdgeIdentity) {
 	close(ec.jobs)
 }
 
-// readLoop reads frames until the socket ends and returns why it ended.
+// readLoop reads frames until the wire ends and returns why it ended. A wire that owns keepalive gets no read
+// deadline: it drops a silent device itself.
 func (ec *edgeConn) readLoop(staleAfter time.Duration) string {
-	ec.ws.SetReadLimit(edgeReadLimit)
-	_ = ec.ws.SetReadDeadline(time.Now().Add(staleAfter))
+	deadlines := !ec.wire.OwnsKeepalive()
+	ec.wire.SetReadLimit(edgeReadLimit)
+	if deadlines {
+		_ = ec.wire.SetReadDeadline(time.Now().Add(staleAfter))
+	}
 	for {
-		mt, data, err := ec.ws.ReadMessage()
+		data, text, err := ec.wire.ReadFrame()
 		if err != nil {
 			ec.mu.Lock()
 			reason := ec.closeReason
@@ -317,8 +322,10 @@ func (ec *edgeConn) readLoop(staleAfter time.Duration) string {
 			return "disconnect"
 		}
 		now := time.Now()
-		_ = ec.ws.SetReadDeadline(now.Add(staleAfter))
-		ec.handleFrame(mt, data, now)
+		if deadlines {
+			_ = ec.wire.SetReadDeadline(now.Add(staleAfter))
+		}
+		ec.handleFrame(text, data, now)
 		ec.maybeReportSeen(now)
 	}
 }
@@ -381,8 +388,8 @@ func (ec *edgeConn) setCloseReason(reason string) {
 	ec.mu.Unlock()
 }
 
-// closeWithReason sends the close frame, waits up to edgeCloseGrace for the device to hang up, sends a WebSocket
-// close and drops the socket. Commands still waiting get unknown once the read loop ends.
+// closeWithReason sends the close frame, waits up to edgeCloseGrace for the device to hang up, ends the wire
+// politely (WebSocket close) and drops it. Commands still waiting get unknown once the read loop ends.
 func (ec *edgeConn) closeWithReason(reason string) {
 	ec.setCloseReason(reason)
 	ec.mu.Lock()
@@ -393,7 +400,7 @@ func (ec *edgeConn) closeWithReason(reason string) {
 		case <-ec.done:
 		case <-time.After(edgeCloseGrace):
 		}
-		_ = ec.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason), time.Now().Add(time.Second))
+		ec.wire.SendClose(reason)
 	}
 	ec.base.Close()
 }
@@ -476,8 +483,8 @@ func isJSONObject(raw json.RawMessage) bool {
 	return len(t) > 0 && t[0] == '{'
 }
 
-func (ec *edgeConn) handleFrame(mt int, data []byte, at time.Time) {
-	if mt != websocket.TextMessage {
+func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
+	if !text {
 		ec.sendError("unsupported_frame", "the protocol uses text frames only", "", "binary")
 		return
 	}
