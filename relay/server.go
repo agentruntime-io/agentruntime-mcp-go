@@ -154,6 +154,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc(EdgeConnectPath, s.handleEdgeConnect)
 	mux.HandleFunc(EdgeEndpointPrefix, s.requireAuth(s.handleEdgeEndpoint))
+	mux.HandleFunc(EdgeResourcePrefix, s.requireAuth(s.handleEdgeResource))
 
 }
 
