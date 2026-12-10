@@ -33,6 +33,7 @@ type fakeEdgeBackend struct {
 	verifyCalls  int
 	announceErr  error
 	pending      map[string][]string
+	queued       int
 	announced    []EdgeAnnouncement
 	connectivity []EdgeConnectivity
 	events       []EdgeEvent
@@ -80,7 +81,7 @@ func (f *fakeEdgeBackend) Announce(ctx context.Context, ep EdgeEndpoint, a EdgeA
 	if err := json.Unmarshal(a.Capabilities, &doc); err != nil {
 		return EdgeWelcome{}, &EdgeRefusal{Code: "invalid_capabilities", Message: err.Error()}
 	}
-	w := EdgeWelcome{Pending: f.pending}
+	w := EdgeWelcome{Pending: f.pending, Queued: f.queued}
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Name: r.Name, Capabilities: r.EdgeCapabilities})
 	}
@@ -357,7 +358,7 @@ func TestEdgeHelloWelcomeAndConnectivity(t *testing.T) {
 	ws, w := connectReady(t, ts)
 
 	got, _ := json.Marshal(w)
-	want := `{"accepted":{"local":[],"relay1":["set_relay"],"sensor":[]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":65536},"pending":{"relay1":["reboot"]},"type":"welcome","v":1}`
+	want := `{"accepted":{"local":[],"relay1":["set_relay"],"sensor":[]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":65536},"pending":{"relay1":["reboot"]},"queued":0,"type":"welcome","v":1}`
 	if string(got) != want {
 		t.Fatalf("welcome\n got %s\nwant %s", got, want)
 	}
@@ -947,7 +948,7 @@ func TestEdgePushWelcomeAndShutdown(t *testing.T) {
 		t.Fatal("push welcome failed")
 	}
 	f := readFrame(t, ws)
-	if got, _ := json.Marshal(f); string(got) != `{"accepted":{"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":65536},"pending":{},"type":"welcome","v":1}` {
+	if got, _ := json.Marshal(f); string(got) != `{"accepted":{"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":65536},"pending":{},"queued":0,"type":"welcome","v":1}` {
 		t.Fatalf("pushed welcome %s", got)
 	}
 	srv.CloseAllEdge(EdgeCloseServerShutdown)
