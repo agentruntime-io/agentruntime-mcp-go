@@ -58,6 +58,9 @@ type TriggerEvent struct {
 	PayloadRaw string `json:"payload_raw,omitempty"`
 	// Channel is the channel envelope for sources that declare one; null for connectors.
 	Channel json.RawMessage `json:"channel"`
+	// ChannelMessage is the shared "record a channel message" object (website-chat design 5A.3),
+	// set by an Enrich hook for a source whose manifest declares a channel; omitted otherwise.
+	ChannelMessage json.RawMessage `json:"channel_message,omitempty"`
 }
 
 // NewTriggerEvent builds the event for a vendor body: a JSON object goes to Payload

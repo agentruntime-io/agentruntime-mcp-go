@@ -1,6 +1,7 @@
 package agentruntimemcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -36,7 +37,8 @@ func ConnectorWebhookPath(adapter, routeToken string) string {
 // InboundWebhookSpec describes one connector's vendor webhook. ServeInboundWebhook turns it
 // into the HTTP handler, so every connector gets the same route-token lookup, body cap,
 // constant-time secret handling, idempotency key, hand-over to control and reply. Only what
-// is vendor specific is written per connector: Verify, EventType and EventKey.
+// is vendor specific is written per connector: Verify, EventType and EventKey, and Enrich
+// when the vendor's webhook carries too little to start a workflow with.
 type InboundWebhookSpec struct {
 	// Adapter is the registry name (telegram, github, ...). The route is /{Adapter}/webhook/{route_token}.
 	Adapter string
@@ -56,8 +58,34 @@ type InboundWebhookSpec struct {
 	// payments-lk uses it to read the merchant key from the connection: its calls are signed
 	// with that key, not with a secret the platform chose.
 	Secret func(ctx context.Context, ingress TriggerIngress) (string, error)
+	// Enrich, when set, runs after Verify and EventType accepted the delivery and before the
+	// event is posted. It lets a connector whose vendor sends only metadata (Resend's
+	// email.received carries no body or headers) fetch the rest with the connection's
+	// credentials and post its own payload, event type and key instead of the vendor body.
+	// A nil result, or an empty field of it, keeps what the vendor body gave. An error answers
+	// 503 and posts nothing, so the vendor retries the delivery later: keep errors for what can
+	// clear up (the vendor API down, a timeout), and let EventType refuse a body Enrich could
+	// never read.
+	Enrich func(ctx context.Context, ingress TriggerIngress, r *http.Request, body []byte) (*InboundEnrichment, error)
 	// Env defaults to LoadTriggerEnv (read per request, so tests can point it at a fake).
 	Env func() TriggerEnv
+}
+
+// InboundEnrichment is what an Enrich hook returns for one verified delivery.
+type InboundEnrichment struct {
+	// Payload replaces the vendor body as the event payload ({{input.*}} in workflows, and what
+	// trigger filters read). It must be a JSON object; nil keeps the vendor body.
+	Payload json.RawMessage
+	// EventType replaces the manifest event id EventType gave (for example an email the loop
+	// guard sets aside goes to email.automated instead of email.received); "" keeps it.
+	EventType string
+	// EventKey replaces the event key; "" keeps the one EventKey (or the body digest) gave. It
+	// must be stable across vendor retries of the same delivery, like EventKey.
+	EventKey string
+	// ChannelMessage is the shared "record a channel message" object (website-chat design 5A.3)
+	// for a source whose manifest declares a channel. It is posted next to the payload as
+	// channel_message; nil sends none. It must be a JSON object when set.
+	ChannelMessage json.RawMessage
 }
 
 // MountInboundWebhook registers the handler for /{adapter}/webhook and /{adapter}/webhook/.
@@ -75,9 +103,12 @@ func MountInboundWebhook(mux *http.ServeMux, spec InboundWebhookSpec) {
 //  2. body read under the cap (413)
 //  3. the route token is resolved by control (404 unknown or off, 503 control unavailable)
 //  4. an empty secret is refused (401), then the connector's Verify runs (401)
-//  5. the event is posted to control, which answers after committing it (502 when control
+//  5. the event type is named (400 when the connector does not recognise the delivery)
+//  6. Enrich, when set, builds the payload, type, key and channel message (503 when it fails,
+//     so the vendor retries)
+//  7. the event is posted to control, which answers after committing it (502 when control
 //     fails, so the vendor retries; 404/400 from control are passed on)
-//  6. 200 {"ok":true}, also for a duplicate and for an event no trigger wants
+//  8. 200 {"ok":true}, also for a duplicate and for an event no trigger wants
 func ServeInboundWebhook(spec InboundWebhookSpec) http.HandlerFunc {
 	adapter := normalizeAdapterSlug(spec.Adapter)
 	prefix := "/" + adapter + "/webhook/"
@@ -179,6 +210,17 @@ func ServeInboundWebhook(spec InboundWebhookSpec) http.HandlerFunc {
 		}
 
 		ev := NewTriggerEvent(token, eventType, eventKey, r.Header.Get("Content-Type"), body)
+		if spec.Enrich != nil {
+			enriched, err := spec.Enrich(ctx, *ingress, r, body)
+			if err == nil {
+				err = applyEnrichment(&ev, enriched)
+			}
+			if err != nil {
+				logError("%s webhook: enriching the event failed (connection %s): %v", adapter, ingress.ConnectionID, err)
+				http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		if _, err := PostTriggerEvent(ctx, env, ev); err != nil {
 			status, msg := triggerPostFailure(err)
 			if status >= 500 {
@@ -194,6 +236,52 @@ func ServeInboundWebhook(spec InboundWebhookSpec) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}
+}
+
+// applyEnrichment puts what an Enrich hook returned onto the event. The payload and the channel
+// message must be JSON objects: control reads both as objects, and a connector bug must not post
+// an event no trigger filter can read.
+func applyEnrichment(ev *TriggerEvent, e *InboundEnrichment) error {
+	if e == nil {
+		return nil
+	}
+	if len(bytes.TrimSpace(e.Payload)) > 0 {
+		obj, err := compactJSONObject(e.Payload)
+		if err != nil {
+			return fmt.Errorf("enriched payload: %w", err)
+		}
+		ev.Payload = obj
+		ev.PayloadRaw = ""
+		ev.ContentType = "application/json"
+	}
+	if len(bytes.TrimSpace(e.ChannelMessage)) > 0 {
+		obj, err := compactJSONObject(e.ChannelMessage)
+		if err != nil {
+			return fmt.Errorf("channel message: %w", err)
+		}
+		ev.ChannelMessage = obj
+	}
+	if t := strings.TrimSpace(e.EventType); t != "" {
+		ev.EventType = t
+	}
+	if k := strings.TrimSpace(e.EventKey); k != "" {
+		ev.EventKey = k
+	}
+	return nil
+}
+
+// compactJSONObject returns raw compacted, or an error when it is not one JSON object.
+func compactJSONObject(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	var probe map[string]json.RawMessage
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &probe) != nil {
+		return nil, errors.New("not a JSON object")
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(buf.Bytes()), nil
 }
 
 // triggerPostFailure decides what the vendor is told when control did not accept an event. The vendor

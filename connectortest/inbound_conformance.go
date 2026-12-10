@@ -147,7 +147,7 @@ func (fc *FakeControl) Events() []map[string]any {
 // It checks the behaviours that keep a public route safe: no credential, a wrong credential and
 // an empty secret are refused, an oversize body is refused, a replay carries the same event key
 // (so the platform dedupes it), an unknown or disabled route is a 404, and a failing control
-// service makes the vendor retry.
+// service or a failing enrichment makes the vendor retry.
 type InboundWebhookConformance struct {
 	Adapter string
 	// Handler serves the connector's webhook routes, typically a mux after RegisterWebhook.
@@ -181,6 +181,18 @@ type InboundWebhookConformance struct {
 	SignStale func(r *http.Request, body []byte, secret string)
 	// Ingress fields reported next to the vendor secret.
 	TenantID, ProjectID, ServerID, ConnectionID string
+
+	// WantPayload is the payload the valid delivery must be posted with, for a connector whose
+	// Enrich hook builds its own payload (Resend fetches the full email). Empty means the vendor
+	// body, byte for byte.
+	WantPayload []byte
+	// WantChannelMessage is the channel_message the valid delivery must carry, for a source that
+	// declares a channel. Empty means none may be posted.
+	WantChannelMessage []byte
+	// BreakEnrich, for a connector with an Enrich hook, makes the next enrichment fail (for
+	// example the vendor API answers 500). The delivery must then answer 503, so the vendor
+	// retries, and nothing may reach control. It runs after the fake control is up.
+	BreakEnrich func(t *testing.T)
 }
 
 func (c InboundWebhookConformance) ingress(secret string) map[string]any {
@@ -288,13 +300,43 @@ func (c InboundWebhookConformance) Run(t *testing.T) {
 			t.Errorf("a JSON object body must be sent as payload, not payload_raw")
 		}
 		var want any
-		_ = json.Unmarshal(c.Body, &want)
-		if !reflect.DeepEqual(ev["payload"], want) {
-			t.Errorf("payload = %v, want the vendor body %v", ev["payload"], want)
+		if len(c.WantPayload) > 0 {
+			if err := json.Unmarshal(c.WantPayload, &want); err != nil {
+				t.Fatalf("conformance: WantPayload is not JSON: %v", err)
+			}
+			if !reflect.DeepEqual(ev["payload"], want) {
+				t.Errorf("payload = %v, want the enriched payload %v", ev["payload"], want)
+			}
+		} else {
+			_ = json.Unmarshal(c.Body, &want)
+			if !reflect.DeepEqual(ev["payload"], want) {
+				t.Errorf("payload = %v, want the vendor body %v", ev["payload"], want)
+			}
 		}
 		if ev["channel"] != nil {
 			t.Errorf("channel must be null for a connector event, got %v", ev["channel"])
 		}
+		if len(c.WantChannelMessage) > 0 {
+			var wantCM any
+			if err := json.Unmarshal(c.WantChannelMessage, &wantCM); err != nil {
+				t.Fatalf("conformance: WantChannelMessage is not JSON: %v", err)
+			}
+			if !reflect.DeepEqual(ev["channel_message"], wantCM) {
+				t.Errorf("channel_message = %v, want %v", ev["channel_message"], wantCM)
+			}
+		} else if cm, has := ev["channel_message"]; has {
+			t.Errorf("no channel_message expected, got %v", cm)
+		}
+	})
+
+	t.Run("a failing enrichment makes the vendor retry", func(t *testing.T) {
+		if c.BreakEnrich == nil {
+			t.Skip("the connector has no Enrich hook")
+		}
+		fc := newControl(t, c.VendorSecret, false)
+		c.BreakEnrich(t)
+		wantStatus(t, do(c.request(ConformanceRouteToken, c.Body, valid(c.VendorSecret))), http.StatusServiceUnavailable)
+		wantNoEvents(t, fc)
 	})
 
 	t.Run("no credential is refused", func(t *testing.T) {
