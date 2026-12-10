@@ -29,6 +29,11 @@ const (
 	EdgeConnectPath = "/v1/edge/connect"
 	// EdgeEndpointPrefix starts the relay-token routes about one endpoint: POST {prefix}{endpoint_id}/close.
 	EdgeEndpointPrefix = "/relay/edge/endpoints/"
+	// EdgeResourcePrefix starts the relay-token routes about one resource: POST {prefix}{resource_id}/desired
+	// (Phase 3, desired state).
+	EdgeResourcePrefix = "/relay/edge/resources/"
+	// EdgeMaxDesiredBodyBytes caps the body of the desired route.
+	EdgeMaxDesiredBodyBytes = 128 * 1024
 
 	EdgeProtocolVersion = 1
 	// EdgeMaxFrameBytes caps every frame in both directions (spec section 9, D4).
@@ -157,9 +162,27 @@ type EdgeAnnouncement struct {
 // The welcome frame also carries "limits": {"mcp_frame_bytes": N}, the largest mcp_request or mcp_response frame
 // on this connection. The relay works N out itself (EdgeMCPFrameBytes, what the client said in hello, whether an
 // mcp_server resource is accepted); a limits field in an EdgeWelcome body is ignored.
+//
+// Phase 3: Desired maps a resource key to its desired state; after the welcome frame the relay sends one desired
+// frame per accepted resource in it ({"v":1,"type":"desired","resource":<key>,"state":{...}}), separate frames so
+// the welcome stays small for boards with a small receive buffer. Recheck lists command ids whose outcome the
+// platform never learned (decision D3); they go in the welcome frame's "recheck", and the device answers an ack for
+// each id it still remembers. Such an ack, and any ack nobody waits for, is handed to the backend's CommandOutcome
+// when it implements EdgeOutcomeBackend.
 type EdgeWelcome struct {
-	Resources []EdgeResource      `json:"resources"`
-	Pending   map[string][]string `json:"pending,omitempty"`
+	Resources []EdgeResource             `json:"resources"`
+	Pending   map[string][]string        `json:"pending,omitempty"`
+	Desired   map[string]json.RawMessage `json:"desired,omitempty"`
+	Recheck   []string                   `json:"recheck,omitempty"`
+}
+
+// EdgeOutcomeBackend is an optional EdgeBackend extension (Phase 3, D3). CommandOutcome gets an ack that no
+// SendEdgeCommand call waits for: the answer to a command listed in welcome.recheck, or one that arrived after its
+// wait ended (the caller was answered unknown). Rechecked says whether the id was in the connection's last
+// welcome.recheck. The backend must only resolve a command of this endpoint whose recorded outcome is unknown: the
+// device can send an ack for any id.
+type EdgeOutcomeBackend interface {
+	CommandOutcome(ctx context.Context, ep EdgeEndpoint, res EdgeCommandResult, rechecked bool) error
 }
 
 // EdgeLimits is the welcome frame's limits object; a client's hello may carry one too, saying the most it takes.
@@ -339,6 +362,23 @@ func (s *Server) PushEdgeWelcome(endpointID string, w EdgeWelcome) bool {
 		return false
 	}
 	return ec.applyWelcome(w) == nil
+}
+
+// SendEdgeDesired sends a desired frame for one resource (by id) to the endpoint's ready connection. It reports
+// whether the frame was sent: false when the endpoint is not connected, the connection does not have the resource
+// among its accepted ones, or the frame would be over 64 KB.
+func (s *Server) SendEdgeDesired(endpointID, resourceID string, state json.RawMessage) bool {
+	ec := s.edgeTable().get(endpointID)
+	if ec == nil || !ec.isReady() {
+		return false
+	}
+	ec.mu.Lock()
+	key := ec.byID[resourceID]
+	ec.mu.Unlock()
+	if key == "" {
+		return false
+	}
+	return ec.sendDesired(key, state) == nil
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -637,6 +677,65 @@ func (s *Server) handleEdgeWelcomePush(w http.ResponseWriter, r *http.Request, e
 	pushed := s.PushEdgeWelcome(endpointID, welcome)
 	log.Printf("relay: edge endpoint %s: welcome pushed by the platform (delivered=%v)", endpointID, pushed)
 	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": endpointID, "pushed": pushed})
+}
+
+// edgeDesiredRequest is the body of POST /relay/edge/resources/{id}/desired (control-service, after a desired state
+// is stored).
+type edgeDesiredRequest struct {
+	TenantID    string          `json:"tenant_id"`
+	EndpointID  string          `json:"endpoint_id"`
+	ResourceKey string          `json:"resource_key"`
+	State       json.RawMessage `json:"state"`
+	DesiredAt   string          `json:"desired_at,omitempty"`
+}
+
+// handleEdgeResource serves the relay-token route about one resource, called by control:
+//
+//	POST /relay/edge/resources/{id}/desired  {"tenant_id","endpoint_id","resource_key","state",...}
+//
+// It sends the device a desired frame. 200 {"resource_id","sent"}: sent is false when the endpoint has no ready
+// connection, the connection belongs to another workspace, or the resource id is not an accepted resource of it (the
+// device then gets the desired state after its next welcome). 400 when state is not a JSON object.
+func (s *Server) handleEdgeResource(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, EdgeResourcePrefix), "/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "desired" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, EdgeMaxDesiredBodyBytes+1))
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	if len(raw) > EdgeMaxDesiredBodyBytes {
+		http.Error(w, "desired body over 128 KB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	var body edgeDesiredRequest
+	if err := json.Unmarshal(raw, &body); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if !isJSONObject(body.State) {
+		http.Error(w, "state must be a JSON object", http.StatusBadRequest)
+		return
+	}
+	resourceID, endpointID := parts[0], strings.TrimSpace(body.EndpointID)
+	if endpointID == "" {
+		http.Error(w, "endpoint_id is required", http.StatusBadRequest)
+		return
+	}
+	sent := false
+	if ec := s.edgeTable().get(endpointID); ec != nil && ec.ep.TenantID == strings.TrimSpace(body.TenantID) {
+		sent = s.SendEdgeDesired(endpointID, resourceID, body.State)
+	}
+	log.Printf("relay: edge endpoint %s resource %s: desired state from the platform (sent=%v)", endpointID, resourceID, sent)
+	writeJSON(w, http.StatusOK, map[string]any{"resource_id": resourceID, "sent": sent})
 }
 
 // forwardEdgeMCP serves the MCP forward route for an mcp_server resource of a connected endpoint (spec section 7):

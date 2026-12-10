@@ -55,6 +55,14 @@ type edgeWelcomeFrame struct {
 	Accepted   map[string][]string `json:"accepted"`
 	Pending    map[string][]string `json:"pending"`
 	Limits     EdgeLimits          `json:"limits"`
+	Recheck    []string            `json:"recheck,omitempty"`
+}
+
+type edgeDesiredFrame struct {
+	V        int             `json:"v"`
+	Type     string          `json:"type"`
+	Resource string          `json:"resource"`
+	State    json.RawMessage `json:"state"`
 }
 
 type edgeCommandFrame struct {
@@ -165,6 +173,7 @@ type edgeConn struct {
 	byID        map[string]string   // resource id -> key
 	waiters     map[string][]chan EdgeCommandResult
 	lastSeen    time.Time
+	rechecked   map[string]bool // ids of the last welcome.recheck
 }
 
 func newEdgeConn(s *Server, ws *websocket.Conn, id EdgeIdentity) *edgeConn {
@@ -640,8 +649,21 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 		accepted[key] = names
 	}
 	ec.mu.Unlock()
+	recheck := make([]string, 0, len(w.Recheck))
+	seen := map[string]bool{}
+	for _, id := range w.Recheck {
+		if id = strings.TrimSpace(id); id != "" && !seen[id] {
+			seen[id] = true
+			recheck = append(recheck, id)
+		}
+	}
 	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Accepted: accepted, Pending: pending,
-		Limits: EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit()}}
+		Limits: EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit()}, Recheck: recheck}
+	ec.mu.Lock()
+	if len(recheck) > 0 {
+		ec.rechecked = seen
+	}
+	ec.mu.Unlock()
 	if err := ec.base.Send(mustJSON(frame)); err != nil {
 		return err
 	}
@@ -649,7 +671,39 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 	ec.ready = true
 	ec.mu.Unlock()
 	ec.s.edgeTable().indexMCP(ec, w.Resources)
+	// Desired states after the welcome, one frame each, in key order.
+	keys := make([]string, 0, len(w.Desired))
+	for k := range w.Desired {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := ec.sendDesired(k, w.Desired[k]); err != nil {
+			log.Printf("relay: edge endpoint %s resource %s: desired state not sent: %v", ec.ep.EndpointID, k, err)
+		}
+	}
 	return nil
+}
+
+// sendDesired sends a desired frame for an accepted resource. The state must be a JSON object.
+func (ec *edgeConn) sendDesired(key string, state json.RawMessage) error {
+	if !isJSONObject(state) {
+		return errors.New("the desired state is not a JSON object")
+	}
+	ec.mu.Lock()
+	_, ok := ec.resources[key]
+	ec.mu.Unlock()
+	if !ok {
+		return errors.New("not an accepted resource of this connection")
+	}
+	frame, err := json.Marshal(edgeDesiredFrame{V: EdgeProtocolVersion, Type: "desired", Resource: key, State: state})
+	if err != nil {
+		return err
+	}
+	if len(frame) > EdgeMaxFrameBytes {
+		return errors.New("the desired frame would be over 64 KB")
+	}
+	return ec.base.Send(frame)
 }
 
 // setResources replaces the accepted resources and compiles their schemas.
@@ -844,8 +898,26 @@ func (ec *edgeConn) onAck(m map[string]json.RawMessage, id string) {
 			res.Error = string(raw)
 		}
 	}
-	if !ec.deliver(id, res) {
-		log.Printf("relay: edge endpoint %s: ack for %s, which nobody waits for (late or repeated)", ec.ep.EndpointID, id)
+	if ec.deliver(id, res) {
+		return
+	}
+	ec.mu.Lock()
+	rechecked := ec.rechecked[id]
+	delete(ec.rechecked, id)
+	ec.mu.Unlock()
+	ob, ok := ec.s.Config.EdgeBackend.(EdgeOutcomeBackend)
+	if !ok {
+		log.Printf("relay: edge endpoint %s: ack for %s, which nobody waits for (late or repeated; rechecked=%v)", ec.ep.EndpointID, truncate(id, 64), rechecked)
+		return
+	}
+	// The outcome of a command whose caller was answered unknown, or that welcome.recheck asked about.
+	queued := ec.enqueue(func(ctx context.Context) {
+		if err := ob.CommandOutcome(ctx, ec.ep, res, rechecked); err != nil {
+			log.Printf("relay: edge endpoint %s: outcome of %s not recorded: %v", ec.ep.EndpointID, truncate(id, 64), err)
+		}
+	})
+	if !queued {
+		log.Printf("relay: edge endpoint %s: outcome of %s dropped (job queue full)", ec.ep.EndpointID, truncate(id, 64))
 	}
 }
 
