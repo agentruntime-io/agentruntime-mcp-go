@@ -2,11 +2,13 @@ package agentruntimemcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 
 	"github.com/agentruntime-io/agentruntime-mcp-go/relay"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -74,20 +76,7 @@ func RunWithRouter(configPath string) error {
 		log.Printf("Composio executor route registered at %s", ComposioExecutorMountPath)
 	}
 
-	relayCfg := relay.ServerConfigFromEnv()
-	if issuer, audience, jwksURL, ok := relay.UserJWTFromEnv(); ok {
-		relayCfg.UserVerifier = newRelayUserVerifier(newJWTVerifier(issuer, audience, jwksURL))
-		log.Printf("Relay user-token auth enabled on %s", relay.HarnessConnectPath)
-	}
-	if relayCfg.OrchestratorCallback != nil {
-		log.Printf("Harness orchestrator callbacks enabled")
-	}
-	if relayCfg.ControlCallback != nil {
-		log.Printf("Relay Control callbacks enabled")
-	}
-	relaySrv := relay.NewServer(relayCfg)
-	relaySrv.RegisterRoutes(mux)
-	log.Printf("Outbound relay routes registered (%s, %s)", relay.MCPConnectPath, relay.HarnessConnectPath)
+	mountRouterRelay(mux)
 
 	for _, name := range names {
 		mountPath := "/" + name + "/mcp"
@@ -131,6 +120,78 @@ func RunWithRouter(configPath string) error {
 
 	log.Printf("MCP router listening on %s (adapters: %v)", addr, names)
 	return http.ListenAndServe(addr, mux)
+}
+
+// ErrRelayServerBuilt is what OnRelayServer answers once RunWithRouter has built its relay server: a hook
+// registered that late would never run, so it is refused instead of silently dropped.
+var ErrRelayServerBuilt = errors.New("agentmcp: the router's relay server is already built; register OnRelayServer hooks from init, before RunWithRouter")
+
+var (
+	relayHooksMu sync.Mutex
+	relayHooks   []func(*relay.Server)
+	relayBuilt   bool // set when RunWithRouter builds its relay server; later registrations are refused
+)
+
+// OnRelayServer registers fn to run on the relay server RunWithRouter builds. Hooks run once, in registration order,
+// after the server is configured from the environment and before any relay route is mounted or the listener
+// starts, so no connection can reach the relay before every hook has run. It is how an adapter in the router
+// process reaches the relay: the devices adapter sets the Edge backend (ServerConfig.EdgeBackend) and keeps the
+// server to deliver device commands. With no hook, the relay is as before (Edge connect answers 503).
+//
+// Register from init. Once RunWithRouter has built the relay server, OnRelayServer refuses with
+// ErrRelayServerBuilt. A nil fn is ignored.
+func OnRelayServer(fn func(*relay.Server)) error {
+	if fn == nil {
+		return nil
+	}
+	relayHooksMu.Lock()
+	defer relayHooksMu.Unlock()
+	if relayBuilt {
+		log.Printf("OnRelayServer: %v", ErrRelayServerBuilt)
+		return ErrRelayServerBuilt
+	}
+	relayHooks = append(relayHooks, fn)
+	return nil
+}
+
+// mountRouterRelay builds the router's relay server, runs the OnRelayServer hooks, and only then mounts the relay
+// routes on mux. RunWithRouter starts listening after this returns.
+func mountRouterRelay(mux *http.ServeMux) *relay.Server {
+	srv := newRouterRelayServer()
+	srv.RegisterRoutes(mux)
+	log.Printf("Outbound relay routes registered (%s, %s, %s)", relay.MCPConnectPath, relay.HarnessConnectPath, relay.EdgeConnectPath)
+	return srv
+}
+
+// newRouterRelayServer builds the router's relay server from the environment and runs the OnRelayServer hooks.
+// It seals the hook list: later registrations are refused.
+func newRouterRelayServer() *relay.Server {
+	relayCfg := relay.ServerConfigFromEnv()
+	if issuer, audience, jwksURL, ok := relay.UserJWTFromEnv(); ok {
+		relayCfg.UserVerifier = newRelayUserVerifier(newJWTVerifier(issuer, audience, jwksURL))
+		log.Printf("Relay user-token auth enabled on %s", relay.HarnessConnectPath)
+	}
+	if relayCfg.OrchestratorCallback != nil {
+		log.Printf("Harness orchestrator callbacks enabled")
+	}
+	if relayCfg.ControlCallback != nil {
+		log.Printf("Relay Control callbacks enabled")
+	}
+	srv := relay.NewServer(relayCfg)
+	relayHooksMu.Lock()
+	relayBuilt = true
+	hooks := make([]func(*relay.Server), len(relayHooks))
+	copy(hooks, relayHooks)
+	relayHooksMu.Unlock()
+	for _, fn := range hooks {
+		fn(srv)
+	}
+	if srv.Config.EdgeBackend != nil {
+		log.Printf("Edge device connect enabled on %s", relay.EdgeConnectPath)
+	} else {
+		log.Printf("No Edge backend: %s answers 503", relay.EdgeConnectPath)
+	}
+	return srv
 }
 
 // mountAdapterExtras mounts the optional routes an adapter declares by implementing
