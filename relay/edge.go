@@ -27,6 +27,9 @@ import (
 const (
 	// EdgeConnectPath is the device WebSocket route. The device key travels only in Authorization: Bearer are_….
 	EdgeConnectPath = "/v1/edge/connect"
+	// EdgeMQTTPath serves MQTT over WebSocket (Phase 4) when ServerConfig.EdgeMQTTWebSocket is on. The device key is
+	// the MQTT CONNECT password; topics edge/v1/{endpoint_id}/up and /down carry the same v1 frames.
+	EdgeMQTTPath = "/v1/edge/mqtt"
 	// EdgeEndpointPrefix starts the relay-token routes about one endpoint: POST {prefix}{endpoint_id}/close.
 	EdgeEndpointPrefix = "/relay/edge/endpoints/"
 	// EdgeResourcePrefix starts the relay-token routes about one resource: POST {prefix}{resource_id}/desired
@@ -59,6 +62,8 @@ const (
 	EdgeDefaultMCPConcurrency = 4
 	// EdgeMaxWelcomeBodyBytes caps the body of the welcome push route.
 	EdgeMaxWelcomeBodyBytes = 1 << 20
+	// EdgeMaxSleepSeconds bounds a sleep frame's for_s (Phase 4 D9): seven days.
+	EdgeMaxSleepSeconds = 7 * 24 * 3600
 
 	edgeKeyPrefix         = "are_"
 	edgeMaxKeyBytes       = 512
@@ -68,7 +73,19 @@ const (
 	edgeBackendTimeout    = 15 * time.Second
 	edgeSeenInterval      = time.Minute
 	edgeVerifyCacheMax    = 10000
+	// edgeSleepGrace is how long a device may stay connected after its sleep frame before the relay drops it.
+	edgeSleepGrace = 10 * time.Second
 )
+
+// Transports of an edge connection (EdgeConnectivity.Transport, EdgeWire.Transport).
+const (
+	EdgeTransportWS   = "ws"
+	EdgeTransportMQTT = "mqtt"
+)
+
+// EdgeReasonSleep is an offline reason, never a close frame reason: the device said in a sleep frame that it goes to
+// sleep (Phase 4 D9); EdgeConnectivity.WakeAt says until when.
+const EdgeReasonSleep = "sleep"
 
 // Close reasons of the close frame (spec section 3.2).
 const (
@@ -169,8 +186,12 @@ type EdgeAnnouncement struct {
 // platform never learned (decision D3); they go in the welcome frame's "recheck", and the device answers an ack for
 // each id it still remembers. Such an ack, and any ack nobody waits for, is handed to the backend's CommandOutcome
 // when it implements EdgeOutcomeBackend.
+//
+// Phase 4 (D9): Queued is how many queued commands the router will deliver now that the endpoint is online; it goes
+// in the welcome frame's "queued", so a sleepy device knows how many commands to wait for before it sleeps.
 type EdgeWelcome struct {
 	Resources []EdgeResource             `json:"resources"`
+	Queued    int                        `json:"queued,omitempty"`
 	Pending   map[string][]string        `json:"pending,omitempty"`
 	Desired   map[string]json.RawMessage `json:"desired,omitempty"`
 	Recheck   []string                   `json:"recheck,omitempty"`
@@ -226,6 +247,10 @@ type EdgeConnectivity struct {
 	// revoked, rotated, server_shutdown, hello_timeout or announce_failed.
 	Reason string
 	At     time.Time
+	// Transport is the connection's transport, EdgeTransportWS or EdgeTransportMQTT (online and offline reports).
+	Transport string
+	// WakeAt is set with Reason sleep: when the device said it wakes up (Phase 4 D9).
+	WakeAt time.Time
 }
 
 // EdgeEvent is an event the relay accepted: its resource and event are accepted, it is within the rate limit and
@@ -554,43 +579,64 @@ func (t *edgeTable) forgetEndpoint(endpointID string) {
 // ---------------------------------------------------------------------------------------------------------------
 // Routes.
 
-// verifyEdgeKey authenticates a device connect: the key comes only from the Authorization header, a yes is cached
-// for at most 60 s, and a backend that cannot answer refuses the connect (fail closed).
+// verifyEdgeKey authenticates a WebSocket device connect: the key comes only from the Authorization header.
 func (s *Server) verifyEdgeKey(r *http.Request) (EdgeIdentity, int, error) {
-	backend := s.Config.EdgeBackend
-	if backend == nil {
+	if s.Config.EdgeBackend == nil {
 		return EdgeIdentity{}, http.StatusServiceUnavailable, errors.New("no edge backend configured")
 	}
 	key, ok := bearerToken(r.Header.Get("Authorization"))
 	if !ok {
 		return EdgeIdentity{}, http.StatusUnauthorized, errAuthMissing
 	}
-	if !strings.HasPrefix(key, edgeKeyPrefix) || len(key) > edgeMaxKeyBytes {
-		return EdgeIdentity{}, http.StatusUnauthorized, errors.New("not an edge key")
-	}
-	t := s.edgeTable()
-	now := time.Now()
-	if id, ok := t.cached(key, now); ok {
-		return id, 0, nil
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), edgeBackendTimeout)
-	defer cancel()
-	id, err := backend.Verify(ctx, key)
+	id, err := s.VerifyEdgeKey(r.Context(), key)
 	if errors.Is(err, ErrEdgeInvalidKey) {
 		return EdgeIdentity{}, http.StatusUnauthorized, err
 	}
 	if err != nil {
-		return EdgeIdentity{}, http.StatusServiceUnavailable, fmt.Errorf("verify unavailable: %w", err)
+		return EdgeIdentity{}, http.StatusServiceUnavailable, err
 	}
-	if strings.TrimSpace(id.EndpointID) == "" || strings.TrimSpace(id.TenantID) == "" {
-		return EdgeIdentity{}, http.StatusServiceUnavailable, errors.New("verify answer has no endpoint or tenant")
-	}
-	if id.Status != "" && id.Status != "active" {
-		return EdgeIdentity{}, http.StatusUnauthorized, fmt.Errorf("endpoint status %q", id.Status)
-	}
-	t.remember(key, id, now)
 	return id, 0, nil
 }
+
+// VerifyEdgeKey checks a device key for any transport: a yes is cached for at most 60 s, and a backend that cannot
+// answer refuses (fail closed). An error wrapping ErrEdgeInvalidKey means the key is bad (WebSocket 401, MQTT "not
+// authorized"); any other error means the platform cannot answer now (503, MQTT "server unavailable").
+func (s *Server) VerifyEdgeKey(ctx context.Context, key string) (EdgeIdentity, error) {
+	backend := s.Config.EdgeBackend
+	if backend == nil {
+		return EdgeIdentity{}, errors.New("no edge backend configured")
+	}
+	if !strings.HasPrefix(key, edgeKeyPrefix) || len(key) > edgeMaxKeyBytes {
+		return EdgeIdentity{}, fmt.Errorf("%w: not an edge key", ErrEdgeInvalidKey)
+	}
+	t := s.edgeTable()
+	now := time.Now()
+	if id, ok := t.cached(key, now); ok {
+		return id, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, edgeBackendTimeout)
+	defer cancel()
+	id, err := backend.Verify(ctx, key)
+	if errors.Is(err, ErrEdgeInvalidKey) {
+		return EdgeIdentity{}, err
+	}
+	if err != nil {
+		return EdgeIdentity{}, fmt.Errorf("verify unavailable: %w", err)
+	}
+	if strings.TrimSpace(id.EndpointID) == "" || strings.TrimSpace(id.TenantID) == "" {
+		return EdgeIdentity{}, errors.New("verify answer has no endpoint or tenant")
+	}
+	if id.Status != "" && id.Status != "active" {
+		return EdgeIdentity{}, fmt.Errorf("%w: endpoint status %q", ErrEdgeInvalidKey, id.Status)
+	}
+	t.remember(key, id, now)
+	return id, nil
+}
+
+// ServeEdgeWire runs one verified device connection on wire until it ends: the same session, frames, limits and
+// registry as /v1/edge/connect. id must be VerifyEdgeKey's answer for the key the device presented. Other
+// transports (package relay/edgemqtt) call it; it blocks.
+func (s *Server) ServeEdgeWire(wire EdgeWire, id EdgeIdentity) { s.runEdgeSession(wire, id) }
 
 func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

@@ -30,6 +30,16 @@ type EdgeWire interface {
 	// OwnsKeepalive reports that the transport keeps the connection alive and drops a silent device itself (MQTT
 	// keepalive). The session then sends no ping frames and sets no read deadline.
 	OwnsKeepalive() bool
+	// Transport names the transport in connectivity reports: EdgeTransportWS or EdgeTransportMQTT. Only a WebSocket
+	// connection may serve local MCP servers (mcp_server resources).
+	Transport() string
+}
+
+// EdgeWireRegistrar is an optional EdgeWire extension. EdgeRegistered is called once, when the session is in the
+// connection table (and claimed in the registry) and before it reads a frame: from then on the endpoint's previous
+// connection is being replaced by this one. The MQTT broker waits for it before its own client takeover.
+type EdgeWireRegistrar interface {
+	EdgeRegistered()
 }
 
 // wsEdgeWire is the WebSocket wire. gorilla/websocket allows one writer at a time, so writes take one lock and
@@ -61,6 +71,7 @@ func (w *wsEdgeWire) Close() error                      { return w.ws.Close() }
 func (w *wsEdgeWire) SetReadLimit(n int64)              { w.ws.SetReadLimit(n) }
 func (w *wsEdgeWire) SetReadDeadline(t time.Time) error { return w.ws.SetReadDeadline(t) }
 func (w *wsEdgeWire) OwnsKeepalive() bool               { return false }
+func (w *wsEdgeWire) Transport() string                 { return EdgeTransportWS }
 
 // attachEdgeWire wires c to an edge wire: a failed write leaves the wire unusable, so it closes the session.
 func attachEdgeWire(c *Conn, w EdgeWire) {

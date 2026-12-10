@@ -36,6 +36,12 @@ type RouterEnv struct {
 	// flight per endpoint (default 4).
 	EdgeMCPFrameBytes  int
 	EdgeMCPConcurrency int
+
+	// Edge MQTT listeners (Phase 4), both off by default: RELAY_EDGE_MQTT_WEBSOCKET=true serves MQTT over WebSocket
+	// at EdgeMQTTPath on the router's own listener; RELAY_EDGE_MQTT_ADDR (e.g. ":1883") opens a plain MQTT TCP
+	// listener for a TLS-terminating network load balancer (never expose it directly).
+	EdgeMQTTWebSocket bool
+	EdgeMQTTAddr      string
 }
 
 // UserJWTFromEnv reads the settings for verifying an IDE user's platform access token on harness connect:
@@ -68,6 +74,9 @@ func LoadRouterEnv() RouterEnv {
 
 		EdgeMCPFrameBytes:  positiveIntEnv("RELAY_EDGE_MCP_FRAME_BYTES"),
 		EdgeMCPConcurrency: positiveIntEnv("RELAY_EDGE_MCP_CONCURRENCY"),
+
+		EdgeMQTTWebSocket: boolEnv("RELAY_EDGE_MQTT_WEBSOCKET"),
+		EdgeMQTTAddr:      strings.TrimSpace(os.Getenv("RELAY_EDGE_MQTT_ADDR")),
 	}
 	warnDeprecatedRouterEnv()
 	return env
@@ -81,6 +90,8 @@ func ServerConfigFromEnv() ServerConfig {
 		PublicBaseURL:      env.PublicBaseURL,
 		EdgeMCPFrameBytes:  env.EdgeMCPFrameBytes,
 		EdgeMCPConcurrency: env.EdgeMCPConcurrency,
+		EdgeMQTTWebSocket:  env.EdgeMQTTWebSocket,
+		EdgeMQTTAddr:       env.EdgeMQTTAddr,
 	}
 	if env.OrchestratorURL != "" {
 		cfg.OrchestratorCallback = NewOrchestratorCallback(env.OrchestratorURL, env.InternalToken)
@@ -89,6 +100,15 @@ func ServerConfigFromEnv() ServerConfig {
 		cfg.ControlCallback = NewControlCallback(env.ControlURL, env.InternalToken)
 	}
 	return cfg
+}
+
+// boolEnv reads a switch: 1, true, yes or on (any case) is true; anything else, unset included, is false.
+func boolEnv(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // positiveIntEnv reads a positive integer; unset is 0 (the default), anything else invalid is logged and 0.

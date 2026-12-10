@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/agentruntime-io/agentruntime-mcp-go/relay"
+	"github.com/agentruntime-io/agentruntime-mcp-go/relay/edgemqtt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -185,6 +186,10 @@ func newRouterRelayServer() *relay.Server {
 	relayHooksMu.Unlock()
 	for _, fn := range hooks {
 		fn(srv)
+	}
+	// Edge MQTT (Phase 4): off unless RELAY_EDGE_MQTT_WEBSOCKET or RELAY_EDGE_MQTT_ADDR is set.
+	if _, err := edgemqtt.Attach(srv); err != nil {
+		log.Printf("Edge MQTT not started: %v", err)
 	}
 	if srv.Config.EdgeBackend != nil {
 		log.Printf("Edge device connect enabled on %s", relay.EdgeConnectPath)

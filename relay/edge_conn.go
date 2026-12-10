@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ type edgeWelcomeFrame struct {
 	Pending    map[string][]string `json:"pending"`
 	Limits     EdgeLimits          `json:"limits"`
 	Recheck    []string            `json:"recheck,omitempty"`
+	Queued     int                 `json:"queued"`
 }
 
 type edgeDesiredFrame struct {
@@ -173,6 +175,7 @@ type edgeConn struct {
 	waiters     map[string][]chan EdgeCommandResult
 	lastSeen    time.Time
 	rechecked   map[string]bool // ids of the last welcome.recheck
+	sleepUntil  time.Time       // set by a sleep frame: the device said it sleeps until then (Phase 4 D9)
 }
 
 func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
@@ -184,7 +187,8 @@ func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
 		resources: map[string]*edgeRes{}, byID: map[string]string{}, waiters: map[string][]chan EdgeCommandResult{}}
 	ec.mcpLimit.Store(EdgeMaxFrameBytes)
 	// Until the device's hello is answered, the verify answer's accepted resources are the ones known.
-	ec.setResources(id.Resources)
+	kept, _ := ec.transportResources(id.Resources)
+	ec.setResources(kept)
 	return ec
 }
 
@@ -258,6 +262,9 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 		go old.closeWithReason(EdgeCloseReplaced)
 	}
 	s.edgeClaim(ec)
+	if r, ok := wire.(EdgeWireRegistrar); ok {
+		r.EdgeRegistered()
+	}
 	log.Printf("relay: edge endpoint %s connected (tenant=%s)", ec.ep.EndpointID, ec.ep.TenantID)
 	go ec.runJobs()
 	pingEvery, staleAfter, helloWait := s.edgeTiming()
@@ -287,11 +294,16 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 	ec.base.Close()
 	ec.mu.Lock()
 	wasOnline := ec.online
+	wakeAt := ec.sleepUntil
 	ec.mu.Unlock()
-	log.Printf("relay: edge endpoint %s disconnected (%s)", ec.ep.EndpointID, reason)
+	off := EdgeConnectivity{Status: EdgeOffline, Reason: reason, At: time.Now(), Transport: wire.Transport()}
+	if !wakeAt.IsZero() && (reason == "disconnect" || reason == "heartbeat_timeout" || reason == EdgeReasonSleep) {
+		off.Reason, off.WakeAt = EdgeReasonSleep, wakeAt
+	}
+	log.Printf("relay: edge endpoint %s disconnected (%s)", ec.ep.EndpointID, off.Reason)
 	if owned && wasOnline {
 		ec.jobs <- func(ctx context.Context) {
-			_ = ec.s.Config.EdgeBackend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOffline, Reason: reason, At: time.Now()})
+			_ = ec.s.Config.EdgeBackend.Connectivity(ctx, ec.ep, off)
 		}
 	}
 	close(ec.jobs)
@@ -520,6 +532,8 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 		_ = ec.base.Send(mustJSON(edgeSimpleFrame{V: EdgeProtocolVersion, Type: "pong", ID: id}))
 	case "ack":
 		ec.onAck(m, id)
+	case "sleep":
+		ec.onSleep(m, id, at)
 	case "error":
 		ec.onDeviceError(m, id)
 	case "event":
@@ -614,7 +628,7 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.mu.Unlock()
 	if first {
 		ec.jobs <- func(ctx context.Context) {
-			_ = backend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOnline, FirmwareVersion: fw, At: time.Now()})
+			_ = backend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOnline, FirmwareVersion: fw, At: time.Now(), Transport: ec.wire.Transport()})
 		}
 	}
 }
@@ -644,10 +658,14 @@ func (ec *edgeConn) negotiateMCPLimit(raw json.RawMessage, w EdgeWelcome) int {
 // applyWelcome installs the accepted resources, sends welcome and marks the connection ready. The welcome's
 // limits are this connection's: a welcome pushed later keeps the MCP frame limit set at hello.
 func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
+	kept, dropped := ec.transportResources(w.Resources)
+	w.Resources = kept
 	ec.setResources(w.Resources)
 	pending := map[string][]string{}
 	for k, v := range w.Pending {
-		pending[k] = append([]string{}, v...)
+		if !slices.Contains(dropped, k) {
+			pending[k] = append([]string{}, v...)
+		}
 	}
 	ec.mu.Lock()
 	accepted := make(map[string][]string, len(ec.resources))
@@ -669,7 +687,7 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 		}
 	}
 	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Accepted: accepted, Pending: pending,
-		Limits: EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit()}, Recheck: recheck}
+		Limits: EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit()}, Recheck: recheck, Queued: max(w.Queued, 0)}
 	ec.mu.Lock()
 	if len(recheck) > 0 {
 		ec.rechecked = seen
@@ -679,8 +697,11 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 		return err
 	}
 	ec.mu.Lock()
-	ec.ready = true
+	ec.ready = ec.sleepUntil.IsZero() // a device that said it sleeps takes no new commands
 	ec.mu.Unlock()
+	if len(dropped) > 0 {
+		ec.sendError("unsupported_transport", "local MCP servers need the WebSocket connection (agentruntime connect); not served over "+ec.wire.Transport()+": "+strings.Join(dropped, ", "), "", "")
+	}
 	ec.s.edgeTable().indexMCP(ec, w.Resources)
 	ec.s.edgePublishMCP(ec, w.Resources)
 	// Desired states after the welcome, one frame each, in key order.
@@ -716,6 +737,52 @@ func (ec *edgeConn) sendDesired(key string, state json.RawMessage) error {
 		return errors.New("the desired frame would be over 64 KB")
 	}
 	return ec.base.Send(frame)
+}
+
+// transportResources splits resources into the ones this connection's transport can serve and the keys of the
+// ones it cannot: mcp_server resources need the WebSocket transport (Phase 4 D10).
+func (ec *edgeConn) transportResources(list []EdgeResource) (kept []EdgeResource, dropped []string) {
+	if ec.wire.Transport() == EdgeTransportWS {
+		return list, nil
+	}
+	kept = make([]EdgeResource, 0, len(list))
+	for _, r := range list {
+		if r.ResourceType == EdgeResourceMCPServer {
+			dropped = append(dropped, r.Key)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	sort.Strings(dropped)
+	return kept, dropped
+}
+
+// onSleep takes a sleep frame (Phase 4 D9): the device goes to sleep for for_s seconds and hangs up. From now on it
+// takes no new commands (they answer not_connected, so callers queue them), and its offline report says sleep with
+// wake_at. A device still connected edgeSleepGrace later is dropped.
+func (ec *edgeConn) onSleep(m map[string]json.RawMessage, id string, at time.Time) {
+	if !ec.isReady() {
+		ec.sendError("not_ready", "send hello and wait for welcome first", id, "sleep")
+		return
+	}
+	var forS int64
+	if json.Unmarshal(m["for_s"], &forS) != nil || forS < 1 || forS > EdgeMaxSleepSeconds {
+		ec.sendError("invalid_sleep", fmt.Sprintf("for_s must be a whole number of seconds from 1 to %d", EdgeMaxSleepSeconds), id, "sleep")
+		return
+	}
+	ec.mu.Lock()
+	ec.sleepUntil = at.Add(time.Duration(forS) * time.Second)
+	ec.ready = false
+	ec.mu.Unlock()
+	log.Printf("relay: edge endpoint %s goes to sleep for %ds", ec.ep.EndpointID, forS)
+	time.AfterFunc(edgeSleepGrace, func() {
+		select {
+		case <-ec.done:
+		default:
+			ec.setCloseReason(EdgeReasonSleep)
+			ec.base.Close()
+		}
+	})
 }
 
 // setResources replaces the accepted resources and compiles their schemas.

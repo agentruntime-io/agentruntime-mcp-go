@@ -81,6 +81,12 @@ type ServerConfig struct {
 	// EdgeMCPConcurrency caps the MCP calls in flight to one endpoint; more are answered 429. Zero means
 	// EdgeDefaultMCPConcurrency (4).
 	EdgeMCPConcurrency int
+	// EdgeMQTTWebSocket and EdgeMQTTAddr switch on the Edge MQTT transport (Phase 4): MQTT over WebSocket at
+	// EdgeMQTTPath, and a plain MQTT TCP listener on EdgeMQTTAddr for a TLS-terminating network load balancer. Both
+	// off by default. The relay only carries the settings: the broker is package relay/edgemqtt, which mounts its
+	// WebSocket handler with SetEdgeMQTTHandler (RunWithRouter does this when either is set).
+	EdgeMQTTWebSocket bool
+	EdgeMQTTAddr      string
 }
 
 
@@ -99,7 +105,13 @@ type Server struct {
 	edge     *edgeTable
 	// Edge timings; zero means the defaults (ping every 30 s, evict after 90 s of silence, hello within 30 s).
 	edgePing, edgeStale, edgeHelloWait time.Duration
+	// edgeMQTT serves EdgeMQTTPath when set (SetEdgeMQTTHandler).
+	edgeMQTT http.Handler
 }
+
+// SetEdgeMQTTHandler mounts h at EdgeMQTTPath (MQTT over WebSocket). Call it before RegisterRoutes; without it the
+// path is not served. The handler authenticates devices itself (the MQTT CONNECT carries the device key).
+func (s *Server) SetEdgeMQTTHandler(h http.Handler) { s.edgeMQTT = h }
 
 
 
@@ -155,7 +167,9 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc(EdgeConnectPath, s.handleEdgeConnect)
 	mux.HandleFunc(EdgeEndpointPrefix, s.requireAuth(s.handleEdgeEndpoint))
 	mux.HandleFunc(EdgeResourcePrefix, s.requireAuth(s.handleEdgeResource))
-
+	if s.edgeMQTT != nil {
+		mux.Handle(EdgeMQTTPath, s.edgeMQTT)
+	}
 }
 
 

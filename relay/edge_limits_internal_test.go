@@ -306,7 +306,7 @@ func TestEdgeWelcomePushRoute(t *testing.T) {
 	}
 	f := readFrame(t, ws)
 	got, _ := json.Marshal(f)
-	want := `{"accepted":{"local":[],"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":1048576},"pending":{"relay1":["self_destruct"]},"type":"welcome","v":1}`
+	want := `{"accepted":{"local":[],"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":1048576},"pending":{"relay1":["self_destruct"]},"queued":0,"type":"welcome","v":1}`
 	if string(got) != want {
 		t.Fatalf("pushed welcome\n got %s\nwant %s (the body's limits are ignored; the hello's negotiated limit stays)", got, want)
 	}
