@@ -61,6 +61,10 @@ func (h *hook) OnConnect(cl *mqtt.Client, pk packets.Packet) error {
 	switch {
 	case errors.Is(err, relay.ErrEdgeInvalidKey):
 		return refuse(notAuthorized, err.Error())
+	case errors.Is(err, relay.ErrEdgeEnrollmentPending):
+		// Phase 5 D10: the key is right, the device waits for an admin. MQTT has no "pending" code: not authorized,
+		// with the reason in the log; the device retries slowly as for any refusal.
+		return refuse(notAuthorized, "enrollment_pending")
 	case err != nil:
 		return refuse(packets.ErrServerUnavailable, err.Error()) // fail closed
 	case cl.ID != id.EndpointID:
