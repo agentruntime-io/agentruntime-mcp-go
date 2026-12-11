@@ -40,7 +40,13 @@ const (
 	EdgeOpReplace   = "replace"   // ConnID; the holder closes that connection with reason replaced
 	EdgeOpConnected = "connected" // reply Done = a ready connection
 	EdgeOpDesired   = "desired"   // ResourceID, Payload (the state), TenantID; reply Done = the frame was sent
-	EdgeOpForget    = "forget"    // broadcast: drop cached verify answers of EndpointID
+
+	// The classic relay (classic_registry.go): self-hosted MCP instances and harness workers.
+	EdgeOpInstanceMCP    = "instance_mcp"    // EndpointID = instance id, Raw, Async, Authorization; reply Status, ContentType, Body
+	EdgeOpHarnessRun     = "harness_run"     // EndpointID = worker id, Raw (the job); reply Status, ContentType, Body
+	EdgeOpHarnessPick    = "harness_pick"    // TenantID, Provider, Tier; reply Done = found, Body = the candidate
+	EdgeOpClassicReplace = "classic_replace" // Kind, EndpointID, ConnID; the holder closes that session
+	EdgeOpForget         = "forget"          // broadcast: drop cached verify answers of EndpointID
 )
 
 // ErrEdgeTaskGone is what EdgeRegistry.Forward returns when no task listens on the target's channel: the task that
@@ -72,6 +78,14 @@ type EdgeForwardRequest struct {
 	Welcome    *EdgeWelcome    `json:"welcome,omitempty"`
 	// Payload is free for operations added later (for example the desired-state route).
 	Payload json.RawMessage `json:"payload,omitempty"`
+	// Classic relay fields: Kind (mcp | harness) for classic_replace, the caller's Authorization for an MCP
+	// instance forward (the connector gets it, as on one task), Provider and Tier for a harness pick.
+	Kind string `json:"kind,omitempty"`
+	// Raw is a classic route's request body as it came (it need not be JSON).
+	Raw           []byte `json:"raw,omitempty"`
+	Authorization string `json:"authorization,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Tier          string `json:"tier,omitempty"`
 }
 
 // EdgeForwardReply is the holder's answer.
@@ -114,6 +128,8 @@ type EdgeRegistry interface {
 	Forward(ctx context.Context, taskID string, req EdgeForwardRequest) (EdgeForwardReply, error)
 	// Broadcast sends req to every task, this one included, without waiting for replies.
 	Broadcast(ctx context.Context, req EdgeForwardRequest) error
+	// Tasks lists the live tasks (this one included): those whose heartbeat is younger than the owner-key TTL.
+	Tasks(ctx context.Context) ([]string, error)
 	// Close stops delivering requests. Claims are left to expire (or were released by their connections).
 	Close() error
 }
@@ -169,6 +185,7 @@ func (localEdgeRegistry) Forward(context.Context, string, EdgeForwardRequest) (E
 }
 func (localEdgeRegistry) Broadcast(context.Context, EdgeForwardRequest) error { return nil }
 func (localEdgeRegistry) Close() error                                        { return nil }
+func (localEdgeRegistry) Tasks(context.Context) ([]string, error)             { return nil, nil }
 
 const (
 	// edgeRegistryTimeout bounds one registry lookup or write.
@@ -453,6 +470,9 @@ func edgeMCPForwardTimeout() time.Duration { return 120 * time.Second }
 // Serving forwarded requests on the holding task.
 
 func (s *Server) handleEdgeForward(ctx context.Context, req EdgeForwardRequest) EdgeForwardReply {
+	if reply, ok := s.handleClassicForward(ctx, req); ok {
+		return reply
+	}
 	t := s.edgeTable()
 	if req.Op == EdgeOpForget {
 		t.forgetEndpoint(req.EndpointID)

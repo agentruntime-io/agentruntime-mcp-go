@@ -7,6 +7,10 @@
 //	                          every 10 s while the socket lives, deleted on close only by its holder
 //	edge:mcp:{resource_id}    "{endpoint_id} {task_id} {conn_id}" serving an mcp_server resource; same TTL and
 //	                          refresh
+//	edge:conn:mcp:{instance_id}, edge:conn:harness:{worker_id}
+//	                          the same, for the classic relay's self-hosted MCP instances and harness workers
+//	edge:tasks                sorted set of live tasks (score: last heartbeat, ms); the harness pick asks each
+//	edge:rl:{name}:{window}   shared fixed-window counters (WindowIncr, WindowCount)
 //
 // Channels:
 //
@@ -124,6 +128,22 @@ func (r *Registry) replyChannel(task, id string) string {
 	return r.prefix + "reply:" + task + ":" + id
 }
 func (r *Registry) allChannel() string { return r.prefix + "all" }
+func (r *Registry) tasksKey() string   { return r.prefix + "tasks" }
+
+// beat records this task in the live-task set (score: now in ms) and drops tasks silent for longer than the TTL.
+func (r *Registry) beat(ctx context.Context) error {
+	now := time.Now()
+	if err := r.rdb.ZAdd(ctx, r.tasksKey(), redis.Z{Score: float64(now.UnixMilli()), Member: r.task}).Err(); err != nil {
+		return err
+	}
+	return r.rdb.ZRemRangeByScore(ctx, r.tasksKey(), "-inf", fmt.Sprint(now.Add(-r.ttl).UnixMilli()-1)).Err()
+}
+
+// Tasks lists the live tasks: those that beat within the TTL.
+func (r *Registry) Tasks(ctx context.Context) ([]string, error) {
+	min := fmt.Sprint(time.Now().Add(-r.ttl).UnixMilli())
+	return r.rdb.ZRangeByScore(ctx, r.tasksKey(), &redis.ZRangeBy{Min: min, Max: "+inf"}).Result()
+}
 
 // mcpValue is an mcp index entry: the endpoint, then the holder, so a cleanup only ever removes its own entries.
 func (r *Registry) mcpValue(endpointID, connID string) string {
@@ -162,6 +182,10 @@ func (r *Registry) Start(handle relay.EdgeForwardHandler) error {
 			confirmed++
 		}
 	}
+	if err := r.beat(ctx); err != nil {
+		_ = ps.Close()
+		return fmt.Errorf("edgeredis: task heartbeat: %w", err)
+	}
 	r.mu.Lock()
 	r.ps = ps
 	r.mu.Unlock()
@@ -192,6 +216,7 @@ func (r *Registry) Close() error {
 		uctx, ucancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = ps.Unsubscribe(uctx)
 		_ = ps.PUnsubscribe(uctx)
+		_ = r.rdb.ZRem(uctx, r.tasksKey(), r.task).Err()
 		ucancel()
 		err = ps.Close()
 	}
@@ -338,6 +363,13 @@ func (r *Registry) refreshLoop() {
 }
 
 func (r *Registry) refresh() {
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), r.ttl/3)
+		if err := r.beat(ctx); err != nil {
+			r.logf("edgeredis: task heartbeat failed: %v", err)
+		}
+		cancel()
+	}
 	r.mu.Lock()
 	snapshot := make(map[string]claim, len(r.owned))
 	for ep, c := range r.owned {
@@ -477,4 +509,39 @@ func (r *Registry) serve(env envelope) {
 	if err := r.rdb.Publish(pctx, r.replyChannel(env.From, env.ID), raw).Err(); err != nil {
 		r.logf("edgeredis: publishing the reply to %s failed: %v", env.From, err)
 	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared counters (for limits that must hold across router tasks, such as the router's per-IP provisioning limit).
+
+func (r *Registry) windowKey(name string, window time.Duration, now time.Time) string {
+	return fmt.Sprintf("%srl:%s:%d", r.prefix, name, now.UnixMilli()/window.Milliseconds())
+}
+
+// WindowIncr adds one to name's count in the current fixed window (aligned to multiples of window) and returns the
+// new count. The key expires after two windows.
+func (r *Registry) WindowIncr(ctx context.Context, name string, window time.Duration) (int64, error) {
+	if window <= 0 {
+		return 0, errors.New("edgeredis: window must be positive")
+	}
+	key := r.windowKey(name, window, time.Now())
+	pipe := r.rdb.TxPipeline()
+	incr := pipe.Incr(ctx, key)
+	pipe.PExpire(ctx, key, 2*window)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, err
+	}
+	return incr.Val(), nil
+}
+
+// WindowCount returns name's count in the current fixed window (0 when there is none).
+func (r *Registry) WindowCount(ctx context.Context, name string, window time.Duration) (int64, error) {
+	if window <= 0 {
+		return 0, errors.New("edgeredis: window must be positive")
+	}
+	n, err := r.rdb.Get(ctx, r.windowKey(name, window, time.Now())).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	return n, err
 }

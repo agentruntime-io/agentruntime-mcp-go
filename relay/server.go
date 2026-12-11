@@ -188,6 +188,9 @@ func (s *Server) startHeartbeat() {
 
 func (s *Server) onMCPOffline(c *Conn, reason string) {
 
+	s.classicRelease(ClassicKindMCP, c.InstanceID, c)
+
+
 	if c == nil || s.Config.ControlCallback == nil {
 
 		return
@@ -203,6 +206,9 @@ func (s *Server) onMCPOffline(c *Conn, reason string) {
 
 
 func (s *Server) onHarnessOffline(c *Conn, reason string) {
+
+	s.classicRelease(ClassicKindHarness, c.WorkerID, c)
+
 
 	if c == nil {
 
@@ -282,6 +288,8 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	attachWebSocket(conn, ws)
 	s.Hub.RegisterMCP(instanceID, conn)
+
+	s.classicClaim(ClassicKindMCP, instanceID, conn)
 	if s.Config.ControlCallback != nil {
 
 		if url := s.instanceCanonicalURL(instanceID); url != "" {
@@ -297,7 +305,15 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		// Only the session the hub still holds reports the instance offline: one a reconnect replaced, or one the
 		// heartbeat already evicted (and reported), must not.
-		if s.Hub.UnregisterMCPConn(instanceID, conn) && s.Config.ControlCallback != nil {
+		owned := s.Hub.UnregisterMCPConn(instanceID, conn)
+
+		if owned {
+
+			s.classicRelease(ClassicKindMCP, instanceID, conn)
+
+		}
+
+		if owned && s.Config.ControlCallback != nil {
 			cb := s.Config.ControlCallback
 			go cb.NotifyInstanceDisconnected(context.Background(), instanceID, tenantID, "disconnect")
 		}
@@ -439,6 +455,8 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 
 	s.Hub.RegisterHarness(workerID, conn)
 
+	s.classicClaim(ClassicKindHarness, workerID, conn)
+
 	if s.Config.OrchestratorCallback != nil {
 
 		cb := s.Config.OrchestratorCallback
@@ -448,7 +466,11 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
-		s.Hub.UnregisterHarnessConn(workerID, conn)
+		if s.Hub.UnregisterHarnessConn(workerID, conn) {
+
+			s.classicRelease(ClassicKindHarness, workerID, conn)
+
+		}
 		conn.Close()
 	}()
 
@@ -576,6 +598,14 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 	conn, ok := s.Hub.GetMCP(instanceID)
 
 	if !ok {
+		// Another router task may hold the instance (classic_registry.go).
+
+		if s.forwardInstanceMCPRemote(w, r, instanceID) {
+
+			return
+
+		}
+
 		// Not a self-hosted instance: it may be an mcp_server resource of a connected Edge endpoint (ar connect).
 		if s.forwardEdgeMCP(w, r, instanceID) {
 			return
@@ -586,6 +616,18 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 		return
 
 	}
+
+	s.forwardMCPInstance(w, r, instanceID, conn)
+
+}
+
+
+
+// forwardMCPInstance forwards to a self-hosted instance this task holds: the route's own call, or one carried
+
+// from another router task.
+
+func (s *Server) forwardMCPInstance(w http.ResponseWriter, r *http.Request, instanceID string, conn *Conn) {
 
 	body, err := io.ReadAll(r.Body)
 
@@ -702,7 +744,7 @@ func (s *Server) handleHarnessPick(w http.ResponseWriter, r *http.Request) {
 
 	tier := strings.TrimSpace(r.URL.Query().Get("tier"))
 
-	conn, ok := s.Hub.PickSharedWorker(tenantID, provider, tier)
+	conn, ok := s.pickHarnessWorker(r.Context(), tenantID, provider, tier)
 
 	if !ok {
 
@@ -756,6 +798,12 @@ func (s *Server) handleHarnessRun(w http.ResponseWriter, r *http.Request) {
 
 	if !ok {
 
+		if s.dispatchHarnessRunRemote(w, r, workerID) {
+
+			return
+
+		}
+
 		http.Error(w, "harness worker not connected", http.StatusServiceUnavailable)
 
 		return
@@ -771,6 +819,18 @@ func (s *Server) handleHarnessRun(w http.ResponseWriter, r *http.Request) {
 		return
 
 	}
+
+	s.dispatchHarnessRun(w, workerID, conn, body)
+
+}
+
+
+
+// dispatchHarnessRun sends a run to a worker this task holds: the route's own call, or one carried from another
+
+// router task.
+
+func (s *Server) dispatchHarnessRun(w http.ResponseWriter, workerID string, conn *Conn, body []byte) {
 
 	var job map[string]any
 
