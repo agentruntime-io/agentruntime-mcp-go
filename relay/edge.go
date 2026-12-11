@@ -98,6 +98,18 @@ const (
 	EdgeCloseRotated        = "rotated"
 	EdgeCloseReplaced       = "replaced"
 	EdgeCloseServerShutdown = "server_shutdown"
+	// EdgeCloseReconfigured: an adapted endpoint's mapping was saved (reliability spec 14.4); the device reconnects
+	// and the relay builds its hello from the new mapping. Control sends it on the close route ("Reconnect now").
+	EdgeCloseReconfigured = "reconfigured"
+)
+
+// Endpoint protocols (EdgeIdentity.Protocol, reliability spec 14.2). An empty protocol is native.
+const (
+	// EdgeProtocolNative: the device runs an AgentRuntime library and speaks the frames itself.
+	EdgeProtocolNative = "native"
+	// EdgeProtocolAdapted: a third-party MQTT device (Shelly, Tasmota, generic). The relay's adapter (package
+	// relay/edgeadapt) speaks for it from the mapping in EdgeIdentity.Adapter; it connects over MQTT only.
+	EdgeProtocolAdapted = "adapted"
 )
 
 // Resource types (Phase 1).
@@ -144,7 +156,15 @@ type EdgeIdentity struct {
 	// stopped working; the relay drops every cached answer for the endpoint.
 	KeySlot  string `json:"key_slot,omitempty"`
 	Promoted bool   `json:"promoted,omitempty"`
+	// Protocol is native (or empty) or adapted (reliability spec 14.2). Adapter is the endpoint's rendered mapping
+	// (edge_endpoints.adapter, at most 32 KB), present exactly when Protocol is adapted. An adapted endpoint
+	// connects over MQTT only, with the endpoint id as the CONNECT username and topics under edge/ext/{id}/.
+	Protocol string          `json:"protocol,omitempty"`
+	Adapter  json.RawMessage `json:"adapter,omitempty"`
 }
+
+// Adapted reports whether the endpoint is a third-party device served by the relay's adapter.
+func (id EdgeIdentity) Adapted() bool { return id.Protocol == EdgeProtocolAdapted }
 
 // EdgeResource is one of an endpoint's resources with its accepted capabilities only.
 type EdgeResource struct {
@@ -266,6 +286,10 @@ const (
 	EdgeReportRecheckForgotten   = "recheck_forgotten"
 	EdgeReportRecheckInterrupted = "recheck_interrupted"
 	EdgeReportRecheckExecuting   = "recheck_executing"
+	// EdgeReportNoAnswer (+ UnknownReason) ends a sent command unknown. The relay sends it itself only for adapted
+	// devices (EdgeSessionHandle.CommandUnknown) when nobody waits for the command; a waited command's unknown is
+	// the router's to report, as for every other result.
+	EdgeReportNoAnswer = "no_answer"
 )
 
 // EdgeCommandReport is one report about a command that the relay makes itself: a stage, a device refusal, a recheck
@@ -492,6 +516,9 @@ const (
 	EdgeUnknownNoAck          = "no_ack"
 	EdgeUnknownConnectionLost = "connection_lost"
 	EdgeUnknownRouterShutdown = "router_shutdown"
+	// EdgeUnknownNotConfirmable: an adapted device's command whose mapping has confirm_by none (reliability spec
+	// 14.3, 14.5). Final: nothing will ever confirm it.
+	EdgeUnknownNotConfirmable = "not_confirmable"
 )
 
 // EdgeCodeRouterDraining is the Code of a not_connected answer while the router drains (section 7.1).
@@ -937,6 +964,16 @@ func (s *Server) VerifyEdgeKey(ctx context.Context, key string) (EdgeIdentity, e
 	if id.Status != "" && id.Status != "active" {
 		return EdgeIdentity{}, fmt.Errorf("%w: endpoint status %q", ErrEdgeInvalidKey, id.Status)
 	}
+	switch id.Protocol {
+	case "", EdgeProtocolNative:
+		id.Protocol, id.Adapter = EdgeProtocolNative, nil
+	case EdgeProtocolAdapted:
+		if absentJSON(id.Adapter) {
+			return EdgeIdentity{}, errors.New("verify answer: an adapted endpoint without its adapter mapping")
+		}
+	default:
+		return EdgeIdentity{}, fmt.Errorf("verify answer: unknown protocol %q", truncate(id.Protocol, 32))
+	}
 	if id.Promoted {
 		// A new key was just proven: the old one must not live on in any task's cache (Phase 5 D22).
 		log.Printf("relay: edge endpoint %s: new key promoted; dropping cached verify answers", id.EndpointID)
@@ -988,6 +1025,13 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "edge service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if id.Adapted() {
+		// Reliability spec 14.2: an adapted endpoint is a third-party MQTT device; the relay speaks for it. Its key
+		// never opens a native session.
+		log.Printf("relay: edge connect refused from %s: endpoint %s is adapted (MQTT only)", r.RemoteAddr, id.EndpointID)
+		http.Error(w, "adapted_endpoint: this endpoint is a third-party MQTT device; connect over MQTT", http.StatusForbidden)
+		return
+	}
 	ws, err := edgeUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // the upgrader has already answered (400 with its reason); never a 401 once the key is good
@@ -997,7 +1041,7 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 
 // handleEdgeEndpoint serves the relay-token routes about one endpoint, both called by control:
 //
-//	POST /relay/edge/endpoints/{id}/close    {"reason":"revoked"|"rotated"}  on revoke and rotate
+//	POST /relay/edge/endpoints/{id}/close    {"reason":"revoked"|"rotated"|"reconfigured"}  on revoke, rotate, adapter save
 //	POST /relay/edge/endpoints/{id}/welcome  an EdgeWelcome                  after an admin approves or rejects
 //	POST /relay/edge/endpoints/{id}/rekey    {"key":"are_…"}                  on schedule or "Rotate with overlap"
 func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -1032,9 +1076,13 @@ func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reason := strings.TrimSpace(body.Reason)
-	if reason != EdgeCloseRevoked && reason != EdgeCloseRotated {
-		http.Error(w, "reason must be revoked or rotated", http.StatusBadRequest)
+	if reason != EdgeCloseRevoked && reason != EdgeCloseRotated && reason != EdgeCloseReconfigured {
+		http.Error(w, "reason must be revoked, rotated or reconfigured", http.StatusBadRequest)
 		return
+	}
+	if reason == EdgeCloseReconfigured {
+		// The mapping travels in the verify answer: every task must verify again so the reconnect gets the new one.
+		s.forgetEdgeEverywhere(parts[0])
 	}
 	closed := s.CloseEdgeEndpoint(parts[0], reason)
 	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": parts[0], "closed": closed})

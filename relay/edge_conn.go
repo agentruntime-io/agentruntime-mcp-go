@@ -365,6 +365,9 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 	if r, ok := wire.(EdgeWireRegistrar); ok {
 		r.EdgeRegistered()
 	}
+	if ws, ok := wire.(EdgeWireSession); ok {
+		ws.EdgeSessionStarted(EdgeSessionHandle{ec: ec})
+	}
 	log.Printf("relay: edge endpoint %s connected (tenant=%s)", ec.ep.EndpointID, ec.ep.TenantID)
 	go ec.runJobs()
 	pingEvery, staleAfter, helloWait := s.edgeTiming()

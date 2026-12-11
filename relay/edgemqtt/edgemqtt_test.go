@@ -190,6 +190,7 @@ type client struct {
 	noAck atomic.Bool // stop answering QoS 1 publishes with PUBACK
 	next  uint16
 	wmu   sync.Mutex
+	kept  []packets.Packet // publishes put aside by subscribeAll (adapter_test.go)
 }
 
 func dialWS(t *testing.T, e *env) net.Conn {

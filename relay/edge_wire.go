@@ -42,6 +42,31 @@ type EdgeWireRegistrar interface {
 	EdgeRegistered()
 }
 
+// EdgeWireSession is an optional EdgeWire extension for a wire that speaks for the device (the adapter wire of
+// relay/edgemqtt, reliability spec 14.1). EdgeSessionStarted is called once, before the first ReadFrame.
+type EdgeWireSession interface {
+	EdgeSessionStarted(h EdgeSessionHandle)
+}
+
+// EdgeSessionHandle lets such a wire end a command with an outcome no v2 frame carries.
+type EdgeSessionHandle struct{ ec *edgeConn }
+
+// CommandUnknown ends command id unknown with reason (EdgeUnknownNotConfirmable or EdgeUnknownNoAck): a waiting
+// SendEdgeCommand gets that answer (the router reports it); when nobody waits, the relay reports no_answer itself.
+func (h EdgeSessionHandle) CommandUnknown(id string, seq int64, reason, msg string) {
+	ec := h.ec
+	if ec == nil || id == "" {
+		return
+	}
+	if seq == 0 {
+		seq = ec.seqOf(id)
+	}
+	if ec.deliver(id, EdgeCommandResult{ID: id, Status: EdgeCommandUnknown, UnknownReason: reason, Error: msg}) {
+		return
+	}
+	ec.report(EdgeCommandReport{ID: id, Seq: seq, Report: EdgeReportNoAnswer, UnknownReason: reason, Error: msg}, "adapter")
+}
+
 // wsEdgeWire is the WebSocket wire. gorilla/websocket allows one writer at a time, so writes take one lock and
 // carry the relay's write deadline.
 type wsEdgeWire struct {

@@ -19,7 +19,12 @@
 //     FromDevice takes device publishes; Tick/NextTick drive state coalescing (one state per resource per second,
 //     latest wins) and confirmation timeouts. Events are deduped by topic and payload hash inside dedupe_window_s.
 //
-// # What the relay wiring (part A3 step 2, relay/edgemqtt and relay/edge.go) must do
+// # How the relay wires it in (relay/edgemqtt adapter.go, hook.go, wire.go; relay/edge.go)
+//
+// Built in part A3 step 2. Notes on the built form: the hello waits for CONNACK (mochi's OnSessionEstablished), so
+// nothing reaches the device before it; the broker's packet ids to a device come from 32768..65535, because mochi
+// shares one in-flight table for both directions and device stacks count from 1; retain is advertised so mochi
+// accepts a retained will at CONNECT, but nothing is ever stored.
 //
 //  1. Verify: the verify answer gains protocol "adapted" and the mapping; Compile it with the endpoint id (a compile
 //     error refuses the login as not authorized and is logged; control already validated it).
