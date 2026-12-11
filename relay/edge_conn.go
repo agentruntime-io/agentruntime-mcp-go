@@ -176,6 +176,12 @@ type edgeConn struct {
 	lastSeen    time.Time
 	rechecked   map[string]bool // ids of the last welcome.recheck
 	sleepUntil  time.Time       // set by a sleep frame: the device said it sleeps until then (Phase 4 D9)
+	// Phase 5: keySlot is the verify answer's key slot, connectedAt when the session started, features the hello's
+	// device.features, rekeyID the rekey frame waiting for its ack (edge_rekey.go).
+	keySlot     string
+	connectedAt time.Time
+	features    []string
+	rekeyID     string
 }
 
 func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
@@ -184,7 +190,8 @@ func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
 	attachEdgeWire(base, wire)
 	ec := &edgeConn{s: s, wire: wire, base: base, ep: ep, lim: newEdgeLimits(time.Now()), jobs: make(chan func(context.Context), edgeJobQueue), done: make(chan struct{}),
 		mcpSlots:  make(chan struct{}, s.edgeMCPConcurrency()),
-		resources: map[string]*edgeRes{}, byID: map[string]string{}, waiters: map[string][]chan EdgeCommandResult{}}
+		resources: map[string]*edgeRes{}, byID: map[string]string{}, waiters: map[string][]chan EdgeCommandResult{},
+		keySlot: id.KeySlot, connectedAt: time.Now()}
 	ec.mcpLimit.Store(EdgeMaxFrameBytes)
 	// Until the device's hello is answered, the verify answer's accepted resources are the ones known.
 	kept, _ := ec.transportResources(id.Resources)
@@ -532,6 +539,8 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 		_ = ec.base.Send(mustJSON(edgeSimpleFrame{V: EdgeProtocolVersion, Type: "pong", ID: id}))
 	case "ack":
 		ec.onAck(m, id)
+	case "rekey_ack":
+		ec.onRekeyAck(id)
 	case "sleep":
 		ec.onSleep(m, id, at)
 	case "error":
@@ -594,9 +603,17 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 		ec.sendError("invalid_hello", "capabilities must be the capability document (a JSON object)", id, "hello")
 		return
 	}
+	device, features, derr := parseEdgeDevice(m["device"])
+	if derr != nil {
+		ec.sendError("invalid_hello", derr.Error(), id, "hello")
+		return
+	}
 	backend := ec.s.Config.EdgeBackend
+	ec.mu.Lock()
+	slot := ec.keySlot
+	ec.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), edgeBackendTimeout)
-	w, err := backend.Announce(ctx, ec.ep, EdgeAnnouncement{FirmwareVersion: fw, Capabilities: caps})
+	w, err := backend.Announce(ctx, ec.ep, EdgeAnnouncement{FirmwareVersion: fw, Capabilities: caps, Device: device, KeySlot: slot, ConnectedAt: ec.edgeConnectedAt()})
 	cancel()
 	var refusal *EdgeRefusal
 	if errors.As(err, &refusal) {
@@ -616,10 +633,18 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	}
 	ec.mu.Lock()
 	ec.fw = fw
+	ec.features = features
 	ec.mu.Unlock()
 	ec.setMCPLimit(ec.negotiateMCPLimit(m["limits"], w))
+	rekey := w.Rekey
+	w.Rekey = nil
 	if err := ec.applyWelcome(w); err != nil {
 		return
+	}
+	if rekey != nil {
+		if err := ec.sendRekey(strings.TrimSpace(rekey.Key)); err != nil {
+			log.Printf("relay: edge endpoint %s: rekey from the announce answer not sent: %v", ec.ep.EndpointID, err)
+		}
 	}
 	ec.mu.Lock()
 	first := !ec.online
@@ -628,7 +653,7 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.mu.Unlock()
 	if first {
 		ec.jobs <- func(ctx context.Context) {
-			_ = backend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOnline, FirmwareVersion: fw, At: time.Now(), Transport: ec.wire.Transport()})
+			_ = backend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOnline, FirmwareVersion: fw, At: time.Now(), Transport: ec.wire.Transport(), Device: device})
 		}
 	}
 }

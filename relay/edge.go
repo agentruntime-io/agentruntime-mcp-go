@@ -102,7 +102,8 @@ const (
 )
 
 // ErrEdgeInvalidKey is what EdgeBackend.Verify returns for a malformed, unknown, wrong or revoked key. The relay
-// answers 401 for it; any other Verify error is read as "the backend cannot answer" and gets 503 (fail closed).
+// answers 401 for it, 403 enrollment_pending for ErrEdgeEnrollmentPending; any other Verify error is read as "the
+// backend cannot answer" and gets 503 (fail closed).
 var ErrEdgeInvalidKey = errors.New("relay: edge key is malformed, unknown, wrong or revoked")
 
 // EdgeRefusal is a definite "no" from the backend with a code for the device's error frame: Announce returns one
@@ -133,6 +134,11 @@ type EdgeIdentity struct {
 	Status          string         `json:"status,omitempty"`
 	Resources       []EdgeResource `json:"resources"`
 	CacheTTLSeconds int            `json:"cache_ttl_seconds,omitempty"`
+	// KeySlot says which of the endpoint's keys the presented key is (Phase 5 part D): current, or next (a key sent
+	// in a rekey frame and not yet used). Promoted: this verify made the next key the current one, and the old key
+	// stopped working; the relay drops every cached answer for the endpoint.
+	KeySlot  string `json:"key_slot,omitempty"`
+	Promoted bool   `json:"promoted,omitempty"`
 }
 
 // EdgeResource is one of an endpoint's resources with its accepted capabilities only.
@@ -169,6 +175,12 @@ type EdgeEventSpec struct {
 type EdgeAnnouncement struct {
 	FirmwareVersion string
 	Capabilities    json.RawMessage // the capability document, as the device sent it
+	// Phase 5: Device is the hello's device block as sent ({hardware_id, lib, features, ota}; nil without one).
+	// KeySlot is the verify answer's key_slot for the key this connection used, ConnectedAt when the relay accepted
+	// the connection: control reads a device that comes back with its old key after a rekey from the two.
+	Device      json.RawMessage
+	KeySlot     string
+	ConnectedAt time.Time
 }
 
 // EdgeWelcome is the announce answer. Resources are the endpoint's resources with their accepted capabilities after
@@ -195,6 +207,9 @@ type EdgeWelcome struct {
 	Pending   map[string][]string        `json:"pending,omitempty"`
 	Desired   map[string]json.RawMessage `json:"desired,omitempty"`
 	Recheck   []string                   `json:"recheck,omitempty"`
+	// Rekey (Phase 5 part D, announce answers only) is a new key the relay sends in a rekey frame right after the
+	// welcome. Ignored in a pushed welcome.
+	Rekey *EdgeRekey `json:"rekey,omitempty"`
 }
 
 // EdgeOutcomeBackend is an optional EdgeBackend extension (Phase 3, D3). CommandOutcome gets an ack that no
@@ -244,13 +259,17 @@ type EdgeConnectivity struct {
 	Status          string
 	FirmwareVersion string
 	// Reason, for offline: disconnect, heartbeat_timeout, replaced is never sent (the new session stays online),
-	// revoked, rotated, server_shutdown, hello_timeout or announce_failed.
+	// revoked, rotated, rekey (Phase 5: the device reconnects at once with its new key), server_shutdown, hello_timeout
+	// or announce_failed.
 	Reason string
 	At     time.Time
 	// Transport is the connection's transport, EdgeTransportWS or EdgeTransportMQTT (online and offline reports).
 	Transport string
 	// WakeAt is set with Reason sleep: when the device said it wakes up (Phase 4 D9).
 	WakeAt time.Time
+	// Device is the hello's device block as sent (online reports only; nil without one), Phase 5. Announce gets it
+	// too; online carries it for backends that act on the online report (OTA offers, part C).
+	Device json.RawMessage
 }
 
 // EdgeEvent is an event the relay accepted: its resource and event are accepted, it is within the rate limit and
@@ -592,6 +611,9 @@ func (s *Server) verifyEdgeKey(r *http.Request) (EdgeIdentity, int, error) {
 	if errors.Is(err, ErrEdgeInvalidKey) {
 		return EdgeIdentity{}, http.StatusUnauthorized, err
 	}
+	if errors.Is(err, ErrEdgeEnrollmentPending) {
+		return EdgeIdentity{}, http.StatusForbidden, err
+	}
 	if err != nil {
 		return EdgeIdentity{}, http.StatusServiceUnavailable, err
 	}
@@ -617,7 +639,7 @@ func (s *Server) VerifyEdgeKey(ctx context.Context, key string) (EdgeIdentity, e
 	ctx, cancel := context.WithTimeout(ctx, edgeBackendTimeout)
 	defer cancel()
 	id, err := backend.Verify(ctx, key)
-	if errors.Is(err, ErrEdgeInvalidKey) {
+	if errors.Is(err, ErrEdgeInvalidKey) || errors.Is(err, ErrEdgeEnrollmentPending) {
 		return EdgeIdentity{}, err
 	}
 	if err != nil {
@@ -628,6 +650,13 @@ func (s *Server) VerifyEdgeKey(ctx context.Context, key string) (EdgeIdentity, e
 	}
 	if id.Status != "" && id.Status != "active" {
 		return EdgeIdentity{}, fmt.Errorf("%w: endpoint status %q", ErrEdgeInvalidKey, id.Status)
+	}
+	if id.Promoted {
+		// A new key was just proven: the old one must not live on in any task's cache (Phase 5 D22).
+		log.Printf("relay: edge endpoint %s: new key promoted; dropping cached verify answers", id.EndpointID)
+		s.forgetEdgeEverywhere(id.EndpointID)
+		id.Promoted = false
+		id.KeySlot = EdgeKeySlotCurrent
 	}
 	t.remember(key, id, now)
 	return id, nil
@@ -651,6 +680,12 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if status == http.StatusForbidden {
+			// Phase 5 D10: the key is right; an admin has not approved the device yet. Retry slowly.
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "enrollment_pending", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "edge service unavailable", http.StatusServiceUnavailable)
 		return
@@ -666,10 +701,11 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 //
 //	POST /relay/edge/endpoints/{id}/close    {"reason":"revoked"|"rotated"}  on revoke and rotate
 //	POST /relay/edge/endpoints/{id}/welcome  an EdgeWelcome                  after an admin approves or rejects
+//	POST /relay/edge/endpoints/{id}/rekey    {"key":"are_…"}                  on schedule or "Rotate with overlap"
 func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, EdgeEndpointPrefix), "/")
 	parts := strings.Split(rest, "/")
-	if len(parts) != 2 || parts[0] == "" || (parts[1] != "close" && parts[1] != "welcome") {
+	if len(parts) != 2 || parts[0] == "" || (parts[1] != "close" && parts[1] != "welcome" && parts[1] != "rekey") {
 		http.NotFound(w, r)
 		return
 	}
@@ -679,6 +715,10 @@ func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	if parts[1] == "welcome" {
 		s.handleEdgeWelcomePush(w, r, parts[0])
+		return
+	}
+	if parts[1] == "rekey" {
+		s.handleEdgeRekey(w, r, parts[0])
 		return
 	}
 	var body struct {
@@ -732,6 +772,7 @@ func (s *Server) handleEdgeWelcomePush(w http.ResponseWriter, r *http.Request, e
 			return
 		}
 	}
+	welcome.Rekey = nil // keys travel only on the rekey route or in the announce answer
 	pushed := s.PushEdgeWelcome(endpointID, welcome)
 	log.Printf("relay: edge endpoint %s: welcome pushed by the platform (delivered=%v)", endpointID, pushed)
 	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": endpointID, "pushed": pushed})

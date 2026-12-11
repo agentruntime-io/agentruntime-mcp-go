@@ -47,6 +47,7 @@ const (
 	EdgeOpHarnessPick    = "harness_pick"    // TenantID, Provider, Tier; reply Done = found, Body = the candidate
 	EdgeOpClassicReplace = "classic_replace" // Kind, EndpointID, ConnID; the holder closes that session
 	EdgeOpForget         = "forget"          // broadcast: drop cached verify answers of EndpointID
+	EdgeOpRekey          = "rekey"           // Payload (an EdgeRekey); reply Done = a rekey frame was sent (Phase 5 part D)
 )
 
 // ErrEdgeTaskGone is what EdgeRegistry.Forward returns when no task listens on the target's channel: the task that
@@ -519,6 +520,12 @@ func (s *Server) handleEdgeForward(ctx context.Context, req EdgeForwardRequest) 
 			return EdgeForwardReply{Held: true} // not this tenant's endpoint: not sent, as on one task
 		}
 		return EdgeForwardReply{Held: true, Done: s.SendEdgeDesired(req.EndpointID, req.ResourceID, req.Payload)}
+	case EdgeOpRekey:
+		var rk EdgeRekey
+		if json.Unmarshal(req.Payload, &rk) != nil {
+			return EdgeForwardReply{Held: true}
+		}
+		return EdgeForwardReply{Held: true, Done: ec.sendRekey(strings.TrimSpace(rk.Key)) == nil}
 	case EdgeOpMCP:
 		hreq, err := http.NewRequestWithContext(context.WithValue(ctx, edgeForwardedKey{}, true), http.MethodPost, MCPInstancePrefix+req.ResourceID, bytes.NewReader(req.Body))
 		if err != nil {
