@@ -114,6 +114,23 @@ type edgeLimits struct {
 	tokens  float64
 	at      time.Time
 	stateAt map[string]time.Time
+	// otaSecond and otaCount count ota_status frames in the current second (edgeOTAStatusPerSecond).
+	otaSecond int64
+	otaCount  int
+}
+
+// takeOTAStatus allows edgeOTAStatusPerSecond ota_status frames per wall-clock second.
+func (l *edgeLimits) takeOTAStatus(at time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if sec := at.Unix(); sec != l.otaSecond {
+		l.otaSecond, l.otaCount = sec, 0
+	}
+	if l.otaCount >= edgeOTAStatusPerSecond {
+		return false
+	}
+	l.otaCount++
+	return true
 }
 
 func newEdgeLimits(now time.Time) *edgeLimits {
@@ -541,6 +558,8 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 		ec.onAck(m, id)
 	case "rekey_ack":
 		ec.onRekeyAck(id)
+	case "ota_status":
+		ec.onOTAStatus(m, id, at)
 	case "sleep":
 		ec.onSleep(m, id, at)
 	case "error":
@@ -608,12 +627,18 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 		ec.sendError("invalid_hello", derr.Error(), id, "hello")
 		return
 	}
+	otaResult, omsg := helloOTAResult(m["ota"])
+	if omsg != "" {
+		ec.sendError("invalid_hello", omsg, id, "hello")
+		return
+	}
 	backend := ec.s.Config.EdgeBackend
 	ec.mu.Lock()
 	slot := ec.keySlot
 	ec.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), edgeBackendTimeout)
-	w, err := backend.Announce(ctx, ec.ep, EdgeAnnouncement{FirmwareVersion: fw, Capabilities: caps, Device: device, KeySlot: slot, ConnectedAt: ec.edgeConnectedAt()})
+	w, err := backend.Announce(ctx, ec.ep, EdgeAnnouncement{FirmwareVersion: fw, Capabilities: caps, Device: device, KeySlot: slot,
+		ConnectedAt: ec.edgeConnectedAt(), OTAResult: otaResult})
 	cancel()
 	var refusal *EdgeRefusal
 	if errors.As(err, &refusal) {
@@ -636,14 +661,18 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.features = features
 	ec.mu.Unlock()
 	ec.setMCPLimit(ec.negotiateMCPLimit(m["limits"], w))
-	rekey := w.Rekey
-	w.Rekey = nil
+	rekey, offer := w.Rekey, w.OTA
+	w.Rekey, w.OTA = nil, nil
 	if err := ec.applyWelcome(w); err != nil {
 		return
 	}
 	if rekey != nil {
 		if err := ec.sendRekey(strings.TrimSpace(rekey.Key)); err != nil {
 			log.Printf("relay: edge endpoint %s: rekey from the announce answer not sent: %v", ec.ep.EndpointID, err)
+		}
+	} else if !absentJSON(offer) {
+		if err := ec.sendOTA(offer); err != nil {
+			log.Printf("relay: edge endpoint %s: ota offer from the announce answer not sent: %v", ec.ep.EndpointID, err)
 		}
 	}
 	ec.mu.Lock()
