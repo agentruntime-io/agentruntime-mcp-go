@@ -34,10 +34,10 @@ func (c *ControlCallback) NotifyInstanceConnected(ctx context.Context, instanceI
 		return
 	}
 	body, _ := json.Marshal(map[string]string{
-		"instance_id":    instanceID,
-		"tenant_id":      tenantID,
-		"canonical_url":  canonicalURL,
-		"connectivity":   "online",
+		"instance_id":   instanceID,
+		"tenant_id":     tenantID,
+		"canonical_url": canonicalURL,
+		"connectivity":  "online",
 	})
 	_ = c.post(ctx, "/internal/mcp/relay/instance-connected", body)
 }

@@ -46,10 +46,10 @@ func (c *Conn) Close() {
 
 // Hub tracks live relay connections keyed by instance_id or worker_id.
 type Hub struct {
-	mu sync.RWMutex
-	mcp           map[string]*Conn
-	harness       map[string]*Conn
-	harnessByUser map[string]string
+	mu             sync.RWMutex
+	mcp            map[string]*Conn
+	harness        map[string]*Conn
+	harnessByUser  map[string]string
 	onWorkerOnline func(workerID, tenantID, userID string)
 }
 
