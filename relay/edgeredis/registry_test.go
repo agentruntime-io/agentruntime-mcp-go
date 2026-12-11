@@ -460,3 +460,31 @@ func TestFromEnvOffByDefault(t *testing.T) {
 		t.Fatal("unknown registry must be an error")
 	}
 }
+
+// The shared window counter: two tasks add to one count; another name or window is separate.
+func TestWindowCounterShared(t *testing.T) {
+	c := redisClient(t)
+	p := prefix()
+	a := newTask(t, c, p, "task-a", 30*time.Second, &backend{})
+	bb := newTask(t, c, p, "task-b", 30*time.Second, &backend{})
+	ctx := context.Background()
+	window := time.Hour // one window for the whole test
+	for i := 1; i <= 3; i++ {
+		tk := a
+		if i%2 == 0 {
+			tk = bb
+		}
+		if n, err := tk.reg.WindowIncr(ctx, "provision:203.0.113.7", window); err != nil || n != int64(i) {
+			t.Fatalf("incr %d: %d %v", i, n, err)
+		}
+	}
+	if n, err := bb.reg.WindowCount(ctx, "provision:203.0.113.7", window); err != nil || n != 3 {
+		t.Fatalf("count: %d %v", n, err)
+	}
+	if n, _ := a.reg.WindowCount(ctx, "provision:198.51.100.1", window); n != 0 {
+		t.Fatalf("other name: %d", n)
+	}
+	if _, err := a.reg.WindowIncr(ctx, "x", 0); err == nil {
+		t.Fatal("zero window must be refused")
+	}
+}
