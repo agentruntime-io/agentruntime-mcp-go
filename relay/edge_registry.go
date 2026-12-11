@@ -14,6 +14,10 @@ package relay
 //   - the close route (revoke, rotate), PushEdgeWelcome (the welcome route), SendEdgeDesired (the desired route),
 //     EdgeConnected
 //   - replace: a device that reconnects to another task closes its old socket on the first task (reason replaced)
+//   - fencing (EDGE_RELIABILITY_SPEC.md section 8.4): a connection is claimed only after its welcome, with its
+//     session epoch; the owner value is "{task} {conn} {epoch}" and a claim never goes below the endpoint's highest
+//     epoch. Forwarded calls carry the epoch they are meant for, and the holder answers Held: false when its
+//     connection's epoch differs.
 //   - forgetting cached verify answers on revoke and rotate, on every task, so a revoked key cannot reconnect to
 //     another task inside the cache window.
 
@@ -49,7 +53,13 @@ const (
 	EdgeOpClassicReplace = "classic_replace" // Kind, EndpointID, ConnID; the holder closes that session
 	EdgeOpForget         = "forget"          // broadcast: drop cached verify answers of EndpointID
 	EdgeOpRekey          = "rekey"           // Payload (an EdgeRekey); reply Done = a rekey frame was sent (Phase 5 part D)
+	EdgeOpJournalAck     = "journal_ack"     // Payload (the seqs); reply Done = a journal_ack frame was sent
+	EdgeOpRecheck        = "recheck"         // Payload (the items); reply Done = a recheck frame was sent
 )
+
+// ErrEdgeStaleClaim is what EdgeRegistry.Claim returns when the endpoint was already claimed with a higher epoch: a
+// newer session holds it (on another task). The relay closes the claiming connection (replaced).
+var ErrEdgeStaleClaim = errors.New("relay: a newer session of the endpoint holds the registry claim")
 
 // ErrEdgeTaskGone is what EdgeRegistry.Forward returns when no task listens on the target's channel: the task that
 // last held the connection has stopped and its owner key has not expired yet. Nothing was delivered.
@@ -68,6 +78,9 @@ func edgeDelivered(err error) bool {
 type EdgeForwardRequest struct {
 	Op         string `json:"op"`
 	EndpointID string `json:"endpoint_id,omitempty"`
+	// Epoch is the session the call is meant for: the command's epoch, or the owner value's epoch for pushes. The
+	// holder answers Held: false when its connection's epoch differs (0: the holder does not check; classic ops).
+	Epoch int64 `json:"epoch,omitempty"`
 	// TenantID, when set, must be the connection's tenant (the desired route checks it).
 	TenantID string `json:"tenant_id,omitempty"`
 	// ConnID names the connection a replace is about (the owner value's connection id).
@@ -102,6 +115,8 @@ type EdgeForwardReply struct {
 	Body        []byte             `json:"body,omitempty"`
 	Done        bool               `json:"done,omitempty"`
 	Error       string             `json:"error,omitempty"`
+	// Epoch answers EdgeOpConnected: the holder's connection epoch.
+	Epoch int64 `json:"epoch,omitempty"`
 }
 
 // EdgeForwardHandler runs a forwarded request on the task that holds the connection.
@@ -115,9 +130,12 @@ type EdgeRegistry interface {
 	TaskID() string
 	// Start begins delivering requests addressed to this task (and broadcasts) to handle. Called once.
 	Start(handle EdgeForwardHandler) error
-	// Claim makes this task's connID the holder of endpointID and returns the previous holder ("" for none).
-	Claim(ctx context.Context, endpointID, connID string) (EdgeOwner, error)
-	// Release drops the claim if connID on this task still holds it, with its mcp_server index.
+	// Claim makes this task's connID, with session epoch, the holder of endpointID and returns the previous holder
+	// (the zero EdgeOwner for none). With epoch > 0 it refuses with ErrEdgeStaleClaim when the endpoint was claimed
+	// with a higher epoch, and raises the endpoint's epoch mark otherwise. Epoch 0 (the classic relay) claims without
+	// a mark.
+	Claim(ctx context.Context, endpointID, connID string, epoch int64) (EdgeOwner, error)
+	// Release drops the claim if connID on this task still holds it (whatever its epoch), with its mcp_server index.
 	Release(ctx context.Context, endpointID, connID string) error
 	// Owner returns the holder of endpointID; the zero EdgeOwner when no task holds it.
 	Owner(ctx context.Context, endpointID string) (EdgeOwner, error)
@@ -136,19 +154,24 @@ type EdgeRegistry interface {
 	Close() error
 }
 
-// EdgeOwner is the holder of an endpoint's connection.
+// EdgeOwner is the holder of an endpoint's connection, with the connection's session epoch (0 for the classic
+// relay's sessions).
 type EdgeOwner struct {
 	TaskID string
 	ConnID string
+	Epoch  int64
 }
 
 // Empty reports whether no task holds the endpoint.
 func (o EdgeOwner) Empty() bool { return o.TaskID == "" }
 
-// String is the owner key's value: "{task_id} {conn_id}".
+// String is the owner key's value: "{task_id} {conn_id} {epoch}", or "{task_id} {conn_id}" with epoch 0.
 func (o EdgeOwner) String() string {
 	if o.Empty() {
 		return ""
+	}
+	if o.Epoch > 0 {
+		return o.TaskID + " " + o.ConnID + " " + strconv.FormatInt(o.Epoch, 10)
 	}
 	return o.TaskID + " " + o.ConnID
 }
@@ -159,8 +182,11 @@ func ParseEdgeOwner(v string) EdgeOwner {
 	if v == "" {
 		return EdgeOwner{}
 	}
-	task, conn, _ := strings.Cut(v, " ")
-	return EdgeOwner{TaskID: task, ConnID: conn}
+	task, rest, _ := strings.Cut(v, " ")
+	conn, epoch, _ := strings.Cut(rest, " ")
+	o := EdgeOwner{TaskID: task, ConnID: conn}
+	o.Epoch, _ = strconv.ParseInt(epoch, 10, 64)
+	return o
 }
 
 // localEdgeRegistry is the in-process registry: this task is the only one, every lookup misses.
@@ -171,7 +197,7 @@ func NewLocalEdgeRegistry() EdgeRegistry { return localEdgeRegistry{} }
 
 func (localEdgeRegistry) TaskID() string                 { return "local" }
 func (localEdgeRegistry) Start(EdgeForwardHandler) error { return nil }
-func (localEdgeRegistry) Claim(context.Context, string, string) (EdgeOwner, error) {
+func (localEdgeRegistry) Claim(context.Context, string, string, int64) (EdgeOwner, error) {
 	return EdgeOwner{}, nil
 }
 func (localEdgeRegistry) Release(context.Context, string, string) error { return nil }
@@ -235,24 +261,28 @@ func edgeRegistryCtx() (context.Context, context.CancelFunc) {
 // ---------------------------------------------------------------------------------------------------------------
 // Connection lifecycle hooks (called from runEdgeSession and applyWelcome).
 
-// edgeClaim records ec as the endpoint's connection and closes a connection the endpoint had on another task.
-func (s *Server) edgeClaim(ec *edgeConn) {
+// edgeClaim records ec, with its session epoch, as the endpoint's connection (after the welcome, section 8.4) and
+// closes a connection the endpoint had on another task. It reports false when a newer session of the endpoint holds
+// the claim: ec is then closed (replaced). A registry that cannot answer leaves ec serving on this task.
+func (s *Server) edgeClaim(ec *edgeConn, epoch int64) bool {
 	reg, shared := s.edgeRegistry()
 	if !shared {
-		return
+		return true
 	}
 	ctx, cancel := edgeRegistryCtx()
 	defer cancel()
-	prev, err := reg.Claim(ctx, ec.ep.EndpointID, ec.base.ID)
+	prev, err := reg.Claim(ctx, ec.ep.EndpointID, ec.base.ID, epoch)
+	if errors.Is(err, ErrEdgeStaleClaim) {
+		log.Printf("relay: edge endpoint %s: session %d is older than the one holding the registry claim; closing it (replaced)", ec.ep.EndpointID, epoch)
+		go ec.closeWithReason(EdgeCloseReplaced)
+		return false
+	}
 	if err != nil {
 		log.Printf("relay: edge endpoint %s: registry claim failed; serving it on this task only: %v", ec.ep.EndpointID, err)
-		return
+		return true
 	}
-	if prev.Empty() || (prev.TaskID == reg.TaskID() && prev.ConnID == ec.base.ID) {
-		return
-	}
-	if prev.TaskID == reg.TaskID() {
-		return // a connection of this task: the local table already replaced it
+	if prev.Empty() || prev.TaskID == reg.TaskID() {
+		return true // nobody, this connection's earlier claim, or a connection the local table already replaced
 	}
 	log.Printf("relay: edge endpoint %s reconnected here; closing its session on task %s (replaced)", ec.ep.EndpointID, prev.TaskID)
 	go func() {
@@ -262,6 +292,7 @@ func (s *Server) edgeClaim(ec *edgeConn) {
 			log.Printf("relay: edge endpoint %s: replace on task %s: %v", ec.ep.EndpointID, prev.TaskID, err)
 		}
 	}()
+	return true
 }
 
 // edgeRelease drops ec's claim (only while ec still holds it).
@@ -316,6 +347,9 @@ func (s *Server) edgeRemote(ctx context.Context, endpointID string, req EdgeForw
 		return reply, false, nil // nobody, or a stale claim of this task: not connected here
 	}
 	req.EndpointID = endpointID
+	if req.Epoch == 0 {
+		req.Epoch = owner.Epoch
+	}
 	reply, err = reg.Forward(ctx, owner.TaskID, req)
 	if err != nil {
 		return reply, false, err
@@ -328,7 +362,7 @@ func (s *Server) remoteEdgeCommand(ctx context.Context, endpointID string, cmd E
 	notConnected := EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Error: "the endpoint is not connected"}
 	fctx, cancel := context.WithTimeout(ctx, clampEdgeTimeout(cmd.Timeout)+edgeForwardGrace)
 	defer cancel()
-	reply, ok, err := s.edgeRemote(fctx, endpointID, EdgeForwardRequest{Op: EdgeOpCommand, Command: &cmd})
+	reply, ok, err := s.edgeRemote(fctx, endpointID, EdgeForwardRequest{Op: EdgeOpCommand, Command: &cmd, Epoch: cmd.Epoch})
 	switch {
 	case ok && reply.Command != nil:
 		res := *reply.Command
@@ -337,7 +371,7 @@ func (s *Server) remoteEdgeCommand(ctx context.Context, endpointID string, cmd E
 	case edgeDelivered(err):
 		// The request reached the holder (publish succeeded) but no answer came back: it may have run.
 		log.Printf("relay: edge command %s to endpoint %s: no answer from the task holding the connection: %v", cmd.ID, endpointID, err)
-		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, Error: "no answer from the router task holding the connection: " + err.Error()}
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, UnknownReason: EdgeUnknownConnectionLost, Error: "no answer from the router task holding the connection: " + err.Error()}
 	case err != nil:
 		log.Printf("relay: edge command %s to endpoint %s: not_connected (%v)", cmd.ID, endpointID, err)
 	default:
@@ -346,10 +380,35 @@ func (s *Server) remoteEdgeCommand(ctx context.Context, endpointID string, cmd E
 	return notConnected
 }
 
-func (s *Server) remoteEdgeConnected(endpointID string) bool {
+func (s *Server) remoteEdgeEpoch(endpointID string) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), edgeForwardShortTimeout)
 	defer cancel()
 	reply, ok, _ := s.edgeRemote(ctx, endpointID, EdgeForwardRequest{Op: EdgeOpConnected})
+	if !ok || !reply.Done {
+		return 0
+	}
+	return reply.Epoch
+}
+
+func (s *Server) remoteEdgeJournalAck(endpointID string, seqs []int64) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), edgeForwardShortTimeout)
+	defer cancel()
+	payload, _ := json.Marshal(seqs)
+	reply, ok, err := s.edgeRemote(ctx, endpointID, EdgeForwardRequest{Op: EdgeOpJournalAck, Payload: payload})
+	if err != nil {
+		log.Printf("relay: edge endpoint %s: journal_ack on the holding task: %v", endpointID, err)
+	}
+	return ok && reply.Done
+}
+
+func (s *Server) remoteEdgeRecheck(endpointID string, items []EdgeRecheck) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), edgeForwardShortTimeout)
+	defer cancel()
+	payload, _ := json.Marshal(items)
+	reply, ok, err := s.edgeRemote(ctx, endpointID, EdgeForwardRequest{Op: EdgeOpRecheck, Payload: payload})
+	if err != nil {
+		log.Printf("relay: edge endpoint %s: recheck on the holding task: %v", endpointID, err)
+	}
 	return ok && reply.Done
 }
 
@@ -485,14 +544,36 @@ func (s *Server) handleEdgeForward(ctx context.Context, req EdgeForwardRequest) 
 		return EdgeForwardReply{}
 	}
 	switch req.Op {
+	case EdgeOpClose, EdgeOpReplace, EdgeOpMCP:
+	default:
+		// Dispatch and pushes: not while draining (the caller answers not connected), and only to the session they
+		// are meant for (section 8.4).
+		if s.Draining() || req.Epoch != ec.sessionEpoch() {
+			return EdgeForwardReply{}
+		}
+	}
+	switch req.Op {
 	case EdgeOpCommand:
 		if req.Command == nil || !ec.isReady() {
 			return EdgeForwardReply{}
 		}
+		edgeFault(EdgeFaultDispatch, ec, req.Command.ID)
 		res := ec.sendCommand(ctx, *req.Command)
 		return EdgeForwardReply{Held: true, Command: &res}
 	case EdgeOpConnected:
-		return EdgeForwardReply{Held: true, Done: ec.isReady()}
+		return EdgeForwardReply{Held: true, Done: ec.isReady(), Epoch: ec.sessionEpoch()}
+	case EdgeOpJournalAck:
+		var seqs []int64
+		if json.Unmarshal(req.Payload, &seqs) != nil || len(seqs) == 0 {
+			return EdgeForwardReply{Held: true}
+		}
+		return EdgeForwardReply{Held: true, Done: ec.sendJournalAck(seqs) == nil}
+	case EdgeOpRecheck:
+		var items []EdgeRecheck
+		if json.Unmarshal(req.Payload, &items) != nil || !ec.isReady() {
+			return EdgeForwardReply{Held: true}
+		}
+		return EdgeForwardReply{Held: true, Done: ec.sendRecheck(items, false) == nil}
 	case EdgeOpClose:
 		t.forgetEndpoint(req.EndpointID)
 		log.Printf("relay: edge endpoint %s closed by the platform via another task (%s)", req.EndpointID, req.Reason)
@@ -506,13 +587,16 @@ func (s *Server) handleEdgeForward(ctx context.Context, req EdgeForwardRequest) 
 		// Out of the table at once, as a local replace does: calls on this task now go to the new holder, and the
 		// ending session neither releases the new holder's key nor reports the endpoint offline.
 		t.unregister(ec)
+		ec.mu.Lock()
+		ec.ready = false // no command or push reaches the replaced session from now on
+		ec.mu.Unlock()
 		go ec.closeWithReason(EdgeCloseReplaced)
 		return EdgeForwardReply{Held: true, Done: true}
 	case EdgeOpWelcome:
 		if req.Welcome == nil || !ec.isReady() {
 			return EdgeForwardReply{}
 		}
-		return EdgeForwardReply{Held: true, Done: ec.applyWelcome(*req.Welcome) == nil}
+		return EdgeForwardReply{Held: true, Done: ec.applyWelcome(*req.Welcome, false) == nil}
 	case EdgeOpDesired:
 		if !ec.isReady() {
 			return EdgeForwardReply{}

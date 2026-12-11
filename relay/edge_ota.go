@@ -18,10 +18,10 @@ import (
 //   - hello's "device" block carries ota:{target, product, key_ids, security_version, slot_bytes} (passed on with the
 //     announcement, edge_rekey.go reads it); after a reboot into a new image hello also carries
 //     "ota": {"id","result":"booted"|"rolled_back"} (EdgeAnnouncement.OTAResult).
-//   - cloud -> device: {"v":1,"type":"ota","id","url","manifest","sig","ttl_ms"} and {"v":1,"type":"ota_cancel","id"}.
+//   - cloud -> device: {"v":2,"type":"ota","id","url","manifest","sig","ttl_ms"} and {"v":2,"type":"ota_cancel","id"}.
 //     An offer comes in the announce answer (EdgeWelcome.OTA, sent after the welcome) or from control through
 //     POST /relay/edge/endpoints/{id}/ota.
-//   - device -> cloud: {"v":1,"type":"ota_status","id","status",...}, handed to EdgeOTABackend.OTAStatus; an answer
+//   - device -> cloud: {"v":2,"type":"ota_status","id","status",...}, handed to EdgeOTABackend.OTAStatus; an answer
 //     with cancel sends ota_cancel.
 
 const (
@@ -101,7 +101,7 @@ func (ec *edgeConn) sendOTA(raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if !ec.isReady() {
+	if !ec.pushable() {
 		return errors.New("the connection is not ready")
 	}
 	log.Printf("relay: edge endpoint %s: %s %s", ec.ep.EndpointID, f.Type, f.ID)

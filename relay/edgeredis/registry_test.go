@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func (b *backend) Announce(ctx context.Context, ep relay.EdgeEndpoint, a relay.E
 	if err := json.Unmarshal(a.Capabilities, &doc); err != nil {
 		return relay.EdgeWelcome{}, &relay.EdgeRefusal{Code: "invalid_capabilities", Message: err.Error()}
 	}
-	var w relay.EdgeWelcome
+	w := relay.EdgeWelcome{Epoch: testEpochs.Add(1), Generation: 1}
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, relay.EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Capabilities: r.EdgeCapabilities})
 	}
@@ -70,7 +71,26 @@ func (b *backend) Connectivity(ctx context.Context, ep relay.EdgeEndpoint, c rel
 	b.connectivity = append(b.connectivity, c)
 	return nil
 }
-func (b *backend) Event(context.Context, relay.EdgeEndpoint, relay.EdgeEvent) error { return nil }
+
+// testEpochs gives every announce, on any task, a higher epoch than the one before: control's session_epoch.
+var testEpochs atomic.Int64
+
+func (b *backend) Events(_ context.Context, _ relay.EdgeEndpoint, _ int64, evs []relay.EdgeEvent) ([]relay.EdgeEventReceipt, error) {
+	out := make([]relay.EdgeEventReceipt, 0, len(evs))
+	for _, ev := range evs {
+		out = append(out, relay.EdgeEventReceipt{ID: ev.ID, Status: relay.EdgeEventStored})
+	}
+	return out, nil
+}
+func (b *backend) CommandReport(context.Context, relay.EdgeEndpoint, int64, relay.EdgeCommandReport) (relay.EdgeReportAnswer, error) {
+	return relay.EdgeReportAnswer{}, nil
+}
+func (b *backend) RecheckNext(context.Context, relay.EdgeEndpoint, int64, relay.EdgeRecheckFrame) ([]relay.EdgeRecheck, bool, error) {
+	return nil, false, nil
+}
+func (b *backend) Health(context.Context, relay.EdgeEndpoint, int64, json.RawMessage) error {
+	return nil
+}
 func (b *backend) State(context.Context, relay.EdgeEndpoint, relay.EdgeState) error { return nil }
 
 func (b *backend) statuses() []string {
@@ -167,7 +187,7 @@ func connect(t *testing.T, tk *task, name string) *device {
 		_ = ws.WriteMessage(websocket.TextMessage, b)
 		wmu.Unlock()
 	}
-	write(json.RawMessage(`{"v":1,"type":"hello","fw":"t","capabilities":` + testCaps + `}`))
+	write(json.RawMessage(`{"v":2,"type":"hello","fw":"t","capabilities":` + testCaps + `}`))
 	go func() {
 		defer close(d.frames)
 		for {
@@ -180,10 +200,10 @@ func connect(t *testing.T, tk *task, name string) *device {
 			switch m["type"] {
 			case "command":
 				if m["command"] == "set_relay" {
-					write(map[string]any{"v": 1, "type": "ack", "id": m["id"], "status": "done", "result": map[string]any{"by": name}})
+					write(map[string]any{"v": 2, "type": "ack", "id": m["id"], "status": "done", "result": map[string]any{"by": name}})
 				}
 			case "mcp_request":
-				write(map[string]any{"v": 1, "type": "mcp_response", "id": m["id"], "status": 201, "body": map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"by": name}}})
+				write(map[string]any{"v": 2, "type": "mcp_response", "id": m["id"], "status": 201, "body": map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"by": name}}})
 			}
 			select {
 			case d.frames <- m:
@@ -237,7 +257,7 @@ func TestCrossTaskCommandMCPWelcomeReplaceClose(t *testing.T) {
 	ctx := context.Background()
 
 	// Nobody holds the endpoint yet.
-	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
+	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
 		t.Fatalf("before connect: %+v", r)
 	}
 	if code, _ := bb.post(t, relay.MCPInstancePrefix+"res_local", `{}`); code != http.StatusServiceUnavailable {
@@ -253,7 +273,7 @@ func TestCrossTaskCommandMCPWelcomeReplaceClose(t *testing.T) {
 	}
 
 	// Command from the task that does not hold the socket.
-	r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{ID: "cmd_x", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), ID: "cmd_x", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	if r.Status != relay.EdgeCommandDone || r.ID != "cmd_x" || string(r.Result) != `{"by":"d1"}` {
 		t.Fatalf("cross-task command: %+v", r)
 	}
@@ -261,11 +281,11 @@ func TestCrossTaskCommandMCPWelcomeReplaceClose(t *testing.T) {
 		t.Fatalf("frame %v", got)
 	}
 	// Same outcomes as a local call: refused before sending, and unknown on timeout.
-	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{ResourceID: "res_relay1", Command: "nope"}); r.Status != relay.EdgeCommandFailed || r.Code != "unknown_command" {
+	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), ResourceID: "res_relay1", Command: "nope"}); r.Status != relay.EdgeCommandFailed || r.Code != "unknown_command" {
 		t.Fatalf("unknown command: %+v", r)
 	}
 	start := time.Now()
-	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "slow", Timeout: 500 * time.Millisecond}); r.Status != relay.EdgeCommandUnknown || !strings.Contains(r.Error, "no ack") {
+	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "slow", Timeout: 500 * time.Millisecond}); r.Status != relay.EdgeCommandUnknown || !strings.Contains(r.Error, "no ack") {
 		t.Fatalf("slow command: %+v", r)
 	}
 	if el := time.Since(start); el > 3*time.Second {
@@ -330,7 +350,7 @@ func TestCrossTaskCommandMCPWelcomeReplaceClose(t *testing.T) {
 	if o, _ := a.reg.Owner(ctx, "ep_1"); o.TaskID != "task-b" {
 		t.Fatalf("task a's release removed task b's claim: %+v", o)
 	}
-	r = a.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "set_relay"})
+	r = a.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: a.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"})
 	if r.Status != relay.EdgeCommandDone || string(r.Result) != `{"by":"d2"}` {
 		t.Fatalf("command after replace: %+v", r)
 	}
@@ -359,7 +379,7 @@ func TestCrossTaskCommandMCPWelcomeReplaceClose(t *testing.T) {
 		}
 		return err != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized
 	})
-	if r := a.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
+	if r := a.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: a.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
 		t.Fatalf("after close: %+v", r)
 	}
 	if code, _ := a.post(t, relay.MCPInstancePrefix+"res_local", `{}`); code != http.StatusServiceUnavailable {
@@ -385,7 +405,7 @@ func TestKilledTaskKeyExpires(t *testing.T) {
 	if o, _ := bb.reg.Owner(ctx, "ep_1"); o.TaskID != "task-a" {
 		t.Fatalf("owner after 2 TTLs: %+v", o)
 	}
-	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandDone {
+	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandDone {
 		t.Fatalf("before the kill: %+v", r)
 	}
 
@@ -397,7 +417,7 @@ func TestKilledTaskKeyExpires(t *testing.T) {
 		return err == nil && n[p+"task:task-a"] == 0
 	})
 	start := time.Now()
-	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
+	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
 		t.Fatalf("key still there, task gone: %+v", r)
 	}
 	if el := time.Since(start); el > time.Second {
@@ -410,7 +430,7 @@ func TestKilledTaskKeyExpires(t *testing.T) {
 	if bb.srv.EdgeConnected("ep_1") {
 		t.Fatal("expired endpoint reads connected")
 	}
-	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
+	if r := bb.srv.SendEdgeCommand(ctx, "ep_1", relay.EdgeCommand{Epoch: bb.srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != relay.EdgeCommandNotConnected {
 		t.Fatalf("after expiry: %+v", r)
 	}
 	if _, err := bb.reg.Forward(ctx, "task-a", relay.EdgeForwardRequest{Op: relay.EdgeOpConnected}); !errors.Is(err, relay.ErrEdgeTaskGone) {

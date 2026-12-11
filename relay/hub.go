@@ -311,3 +311,21 @@ func (h *Hub) Touch(conn *Conn) {
 }
 
 var DefaultHub = NewHub()
+
+// CloseAll closes every MCP instance and harness worker session and reports how many there were (a graceful
+// router stop; the sessions reconnect to another task).
+func (h *Hub) CloseAll() int {
+	h.mu.RLock()
+	conns := make([]*Conn, 0, len(h.mcp)+len(h.harness))
+	for _, c := range h.mcp {
+		conns = append(conns, c)
+	}
+	for _, c := range h.harness {
+		conns = append(conns, c)
+	}
+	h.mu.RUnlock()
+	for _, c := range conns {
+		c.Close()
+	}
+	return len(conns)
+}

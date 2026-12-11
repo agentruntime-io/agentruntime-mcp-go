@@ -2,6 +2,7 @@ package agentruntimemcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -26,7 +27,16 @@ func (*countingEdgeBackend) Announce(context.Context, relay.EdgeEndpoint, relay.
 func (*countingEdgeBackend) Connectivity(context.Context, relay.EdgeEndpoint, relay.EdgeConnectivity) error {
 	return nil
 }
-func (*countingEdgeBackend) Event(context.Context, relay.EdgeEndpoint, relay.EdgeEvent) error {
+func (*countingEdgeBackend) Events(context.Context, relay.EdgeEndpoint, int64, []relay.EdgeEvent) ([]relay.EdgeEventReceipt, error) {
+	return nil, nil
+}
+func (*countingEdgeBackend) CommandReport(context.Context, relay.EdgeEndpoint, int64, relay.EdgeCommandReport) (relay.EdgeReportAnswer, error) {
+	return relay.EdgeReportAnswer{}, nil
+}
+func (*countingEdgeBackend) RecheckNext(context.Context, relay.EdgeEndpoint, int64, relay.EdgeRecheckFrame) ([]relay.EdgeRecheck, bool, error) {
+	return nil, false, nil
+}
+func (*countingEdgeBackend) Health(context.Context, relay.EdgeEndpoint, int64, json.RawMessage) error {
 	return nil
 }
 func (*countingEdgeBackend) State(context.Context, relay.EdgeEndpoint, relay.EdgeState) error {

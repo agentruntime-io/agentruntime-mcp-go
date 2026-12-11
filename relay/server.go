@@ -87,6 +87,13 @@ type ServerConfig struct {
 	// WebSocket handler with SetEdgeMQTTHandler (RunWithRouter does this when either is set).
 	EdgeMQTTWebSocket bool
 	EdgeMQTTAddr      string
+	// EdgeDrainWindow, EdgeReconnectSpread and EdgeReplayPerSecond tune the reliability pieces (monorepo
+	// docs/architecture/EDGE_RELIABILITY_SPEC.md sections 5.3 and 7): the drain's in-flight window (default 10 s,
+	// at most 20 s), the spread of the reconnect hints in close frames (default 20 s), and the server-wide replay
+	// bucket (default 500 records per second). Zero means the default.
+	EdgeDrainWindow     time.Duration
+	EdgeReconnectSpread time.Duration
+	EdgeReplayPerSecond int
 }
 
 
@@ -107,6 +114,11 @@ type Server struct {
 	edgePing, edgeStale, edgeHelloWait time.Duration
 	// edgeMQTT serves EdgeMQTTPath when set (SetEdgeMQTTHandler).
 	edgeMQTT http.Handler
+	// Reliability timings; zero means the defaults (event batch 100 ms, recheck frame due after 30 s, its attempt
+	// complete after 60 s).
+	edgeBatchWait, edgeRecheckWait, edgeRecheckComplete time.Duration
+	// drain is the router drain (edge_drain.go).
+	drain edgeDrainState
 }
 
 // SetEdgeMQTTHandler mounts h at EdgeMQTTPath (MQTT over WebSocket). Call it before RegisterRoutes; without it the

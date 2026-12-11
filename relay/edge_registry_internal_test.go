@@ -17,7 +17,7 @@ type fakeRegistry struct {
 
 func (fakeRegistry) TaskID() string { return "me" }
 func (fakeRegistry) Owner(context.Context, string) (EdgeOwner, error) {
-	return EdgeOwner{TaskID: "other", ConnID: "c1"}, nil
+	return EdgeOwner{TaskID: "other", ConnID: "c1", Epoch: 1}, nil
 }
 func (fakeRegistry) MCPEndpoint(context.Context, string) (string, error) { return "ep_1", nil }
 func (f fakeRegistry) Forward(context.Context, string, EdgeForwardRequest) (EdgeForwardReply, error) {
@@ -43,7 +43,7 @@ func TestEdgeRemoteOutcomes(t *testing.T) {
 			if err := srv.SetEdgeRegistry(fakeRegistry{err: tc.err}); err != nil {
 				t.Fatal(err)
 			}
-			if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != tc.status {
+			if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != tc.status {
 				t.Fatalf("command: want %s, got %+v", tc.status, r)
 			}
 			req, _ := http.NewRequest(http.MethodPost, ts.URL+MCPInstancePrefix+"res_local", strings.NewReader(`{}`))

@@ -1,6 +1,6 @@
 package relay
 
-// The transport under one edge session. The session (edge_conn.go) speaks the v1 frames; a wire only moves them.
+// The transport under one edge session. The session (edge_conn.go) speaks the protocol v2 frames; a wire only moves them.
 // The WebSocket wire is /v1/edge/connect. Other transports (MQTT, Phase 4) implement EdgeWire in their own package.
 
 import (
@@ -10,7 +10,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// EdgeWire carries the v1 frames of one device connection.
+// EdgeWire carries the frames of one device connection.
 type EdgeWire interface {
 	// ReadFrame blocks for the next frame from the device. text is false for a frame the protocol does not use
 	// (a binary WebSocket frame). An error ends the session; an error whose Timeout() is true (net.Error) reads as
