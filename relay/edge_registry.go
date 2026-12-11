@@ -40,6 +40,7 @@ const (
 	EdgeOpReplace   = "replace"   // ConnID; the holder closes that connection with reason replaced
 	EdgeOpConnected = "connected" // reply Done = a ready connection
 	EdgeOpDesired   = "desired"   // ResourceID, Payload (the state), TenantID; reply Done = the frame was sent
+	EdgeOpOTA       = "ota"       // Payload (the ota or ota_cancel frame), TenantID; reply Done = the frame was sent
 
 	// The classic relay (classic_registry.go): self-hosted MCP instances and harness workers.
 	EdgeOpInstanceMCP    = "instance_mcp"    // EndpointID = instance id, Raw, Async, Authorization; reply Status, ContentType, Body
@@ -526,6 +527,14 @@ func (s *Server) handleEdgeForward(ctx context.Context, req EdgeForwardRequest) 
 			return EdgeForwardReply{Held: true}
 		}
 		return EdgeForwardReply{Held: true, Done: ec.sendRekey(strings.TrimSpace(rk.Key)) == nil}
+	case EdgeOpOTA:
+		if !ec.isReady() {
+			return EdgeForwardReply{}
+		}
+		if req.TenantID != "" && req.TenantID != ec.ep.TenantID {
+			return EdgeForwardReply{Held: true}
+		}
+		return EdgeForwardReply{Held: true, Done: ec.sendOTA(req.Payload) == nil}
 	case EdgeOpMCP:
 		hreq, err := http.NewRequestWithContext(context.WithValue(ctx, edgeForwardedKey{}, true), http.MethodPost, MCPInstancePrefix+req.ResourceID, bytes.NewReader(req.Body))
 		if err != nil {

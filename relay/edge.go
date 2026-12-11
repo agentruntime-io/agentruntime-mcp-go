@@ -181,6 +181,8 @@ type EdgeAnnouncement struct {
 	Device      json.RawMessage
 	KeySlot     string
 	ConnectedAt time.Time
+	// OTAResult is the hello's ota object after a reboot into a new image (Phase 5 part C, edge_ota.go).
+	OTAResult *EdgeOTAResult
 }
 
 // EdgeWelcome is the announce answer. Resources are the endpoint's resources with their accepted capabilities after
@@ -210,6 +212,10 @@ type EdgeWelcome struct {
 	// Rekey (Phase 5 part D, announce answers only) is a new key the relay sends in a rekey frame right after the
 	// welcome. Ignored in a pushed welcome.
 	Rekey *EdgeRekey `json:"rekey,omitempty"`
+	// OTA (Phase 5 part C, announce answers only) is an offer the relay sends in an ota frame right after the
+	// welcome: the "ota" frame without "v" (edge_ota.go). Not sent when Rekey is (the rekey closes the socket; the
+	// platform offers again on the next connect). Ignored in a pushed welcome.
+	OTA json.RawMessage `json:"ota,omitempty"`
 }
 
 // EdgeOutcomeBackend is an optional EdgeBackend extension (Phase 3, D3). CommandOutcome gets an ack that no
@@ -705,7 +711,7 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, EdgeEndpointPrefix), "/")
 	parts := strings.Split(rest, "/")
-	if len(parts) != 2 || parts[0] == "" || (parts[1] != "close" && parts[1] != "welcome" && parts[1] != "rekey") {
+	if len(parts) != 2 || parts[0] == "" || (parts[1] != "close" && parts[1] != "welcome" && parts[1] != "ota" && parts[1] != "rekey") {
 		http.NotFound(w, r)
 		return
 	}
@@ -715,6 +721,10 @@ func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	if parts[1] == "welcome" {
 		s.handleEdgeWelcomePush(w, r, parts[0])
+		return
+	}
+	if parts[1] == "ota" {
+		s.handleEdgeOTAPush(w, r, parts[0]) // edge_ota.go
 		return
 	}
 	if parts[1] == "rekey" {
@@ -773,6 +783,7 @@ func (s *Server) handleEdgeWelcomePush(w http.ResponseWriter, r *http.Request, e
 		}
 	}
 	welcome.Rekey = nil // keys travel only on the rekey route or in the announce answer
+	welcome.OTA = nil   // offers travel only on the ota route or in the announce answer
 	pushed := s.PushEdgeWelcome(endpointID, welcome)
 	log.Printf("relay: edge endpoint %s: welcome pushed by the platform (delivered=%v)", endpointID, pushed)
 	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": endpointID, "pushed": pushed})
