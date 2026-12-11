@@ -8,8 +8,8 @@ package relay
 //
 // Rotation. Control makes a new key and the relay delivers it on the live, authenticated socket, after the welcome:
 //
-//	cloud -> device  {"v":1,"type":"rekey","id":"rk_…","key":"are_…"}
-//	device -> cloud  {"v":1,"type":"rekey_ack","id":"rk_…"}
+//	cloud -> device  {"v":2,"type":"rekey","id":"rk_…","key":"are_…"}
+//	device -> cloud  {"v":2,"type":"rekey_ack","id":"rk_…"}
 //
 // On the ack the relay closes the socket with reason rekey and the device reconnects at once with the new key. The
 // key arrives in the announce answer (EdgeWelcome.Rekey, on connect) or on POST /relay/edge/endpoints/{id}/rekey
@@ -124,7 +124,7 @@ func (ec *edgeConn) sendRekey(key string) error {
 	if !validRekeyKey(ec.ep.EndpointID, key) {
 		return errors.New("the key is not one of this endpoint's keys")
 	}
-	if !ec.isReady() || !ec.supportsRekey() {
+	if !ec.pushable() || !ec.supportsRekey() {
 		return errors.New("no ready connection that takes rekey frames")
 	}
 	id := "rk_" + strings.ReplaceAll(uuid.NewString(), "-", "")

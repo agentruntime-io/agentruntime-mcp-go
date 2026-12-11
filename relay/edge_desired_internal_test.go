@@ -6,44 +6,20 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
 
-// outcomeBackend adds Phase 3 to the fake: desired states and recheck ids in the announce answer, and
-// CommandOutcome.
+// outcomeBackend adds desired states to the fake's announce answer.
 type outcomeBackend struct {
 	*fakeEdgeBackend
-	desired  map[string]json.RawMessage
-	recheck  []string
-	mu       sync.Mutex
-	outcomes []recordedOutcome
-}
-
-type recordedOutcome struct {
-	res       EdgeCommandResult
-	rechecked bool
-	endpoint  string
+	desired map[string]json.RawMessage
 }
 
 func (b *outcomeBackend) Announce(ctx context.Context, ep EdgeEndpoint, a EdgeAnnouncement) (EdgeWelcome, error) {
 	w, err := b.fakeEdgeBackend.Announce(ctx, ep, a)
-	w.Desired, w.Recheck = b.desired, b.recheck
+	w.Desired = b.desired
 	return w, err
-}
-
-func (b *outcomeBackend) CommandOutcome(ctx context.Context, ep EdgeEndpoint, res EdgeCommandResult, rechecked bool) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.outcomes = append(b.outcomes, recordedOutcome{res: res, rechecked: rechecked, endpoint: ep.EndpointID})
-	return nil
-}
-
-func (b *outcomeBackend) got() []recordedOutcome {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]recordedOutcome(nil), b.outcomes...)
 }
 
 func frameJSON(t *testing.T, f map[string]any) string {
@@ -60,19 +36,19 @@ func TestEdgeWelcomeRecheckThenDesiredFrames(t *testing.T) {
 			"gone":    json.RawMessage(`{"x":1}`), // not an accepted resource: not sent
 			"bad_one": json.RawMessage(`[1]`),
 		},
-		recheck: []string{"cmd_a", "", "cmd_b", "cmd_a"},
 	}
+	b.recheck = []EdgeRecheck{{ID: "cmd_a", Seq: 4, Generation: 1, Boot: 2, Tracking: "journal"}, {ID: ""}, {ID: "cmd_b", Seq: 5, Generation: 1, Boot: 2, Tracking: "volatile"}, {ID: "cmd_a", Seq: 9}}
 	_, ts := newEdgeServer(t, b)
 	ws, w := connectReady(t, ts)
-	if got := frameJSON(t, map[string]any{"recheck": w["recheck"]}); got != `{"recheck":["cmd_a","cmd_b"]}` {
+	if got := frameJSON(t, map[string]any{"recheck": w["recheck"]}); got != `{"recheck":[{"boot":2,"generation":1,"id":"cmd_a","seq":4,"tracking":"journal"},{"boot":2,"generation":1,"id":"cmd_b","seq":5,"tracking":"volatile"}]}` {
 		t.Fatalf("welcome recheck %s", got)
 	}
 	if _, ok := w["desired"]; ok {
 		t.Fatalf("desired states go in their own frames, not in welcome: %v", w)
 	}
 	want := []string{
-		`{"resource":"relay1","state":{"relay":true},"type":"desired","v":1}`,
-		`{"resource":"sensor","state":{"rate":5},"type":"desired","v":1}`,
+		`{"resource":"relay1","state":{"relay":true},"type":"desired","v":2}`,
+		`{"resource":"sensor","state":{"rate":5},"type":"desired","v":2}`,
 	}
 	for _, wf := range want {
 		if got := frameJSON(t, readFrame(t, ws)); got != wf {
@@ -80,37 +56,30 @@ func TestEdgeWelcomeRecheckThenDesiredFrames(t *testing.T) {
 		}
 	}
 
-	// The device answers a rechecked id it remembers: the backend gets the outcome, marked rechecked.
-	sendJSON(t, ws, `{"v":1,"type":"ack","id":"cmd_b","status":"done","result":{"relay":true}}`)
-	edgeWaitFor(t, "recheck outcome", func() bool { return len(b.got()) == 1 })
-	o := b.got()[0]
-	if !o.rechecked || o.endpoint != "ep_1" || o.res.ID != "cmd_b" || o.res.Status != EdgeCommandDone || string(o.res.Result) != `{"relay":true}` {
-		t.Fatalf("outcome %+v", o)
-	}
-	// A second ack for the same id is no longer a recheck answer.
-	sendJSON(t, ws, `{"v":1,"type":"ack","id":"cmd_b","status":"done"}`)
-	edgeWaitFor(t, "second outcome", func() bool { return len(b.got()) == 2 })
-	if b.got()[1].rechecked {
-		t.Fatal("a repeated ack must not count as a recheck answer again")
+	// The device answers a rechecked id with an outcome: the backend gets the report, with the item's seq.
+	sendJSON(t, ws, `{"v":2,"type":"outcome","id":"cmd_b","seq":5,"status":"done","result":{"relay":true}}`)
+	edgeWaitFor(t, "recheck outcome", func() bool { return len(b.reportsSnapshot()) == 1 })
+	if r := b.reportsSnapshot()[0]; r.ID != "cmd_b" || r.Seq != 5 || r.Report != EdgeReportDone || string(r.Result) != `{"relay":true}` {
+		t.Fatalf("report %+v", r)
 	}
 }
 
-func TestEdgeLateAckGoesToCommandOutcome(t *testing.T) {
-	b := &outcomeBackend{fakeEdgeBackend: newFakeEdgeBackend()}
+func TestEdgeLateAckGoesToCommandReport(t *testing.T) {
+	b := newFakeEdgeBackend()
 	srv, ts := newEdgeServer(t, b)
-	ws, _ := connectReady(t, ts)
-	res := srv.SendEdgeCommand(t.Context(), "ep_1", EdgeCommand{ID: "cmd_late", Resource: "relay1", Command: "set_relay",
-		Args: json.RawMessage(`{"on":true}`), Timeout: 50 * time.Millisecond})
-	if res.Status != EdgeCommandUnknown {
+	ws, w := connectReady(t, ts)
+	res := srv.SendEdgeCommand(t.Context(), "ep_1", EdgeCommand{ID: "cmd_late", Resource: "relay1", Command: "set_relay", Seq: 17, Epoch: int64(w["epoch"].(float64)),
+		Args: json.RawMessage(`{"on":true}`), Timeout: 50 * time.Millisecond, TTL: time.Second})
+	if res.Status != EdgeCommandUnknown || res.UnknownReason != EdgeUnknownNoAck {
 		t.Fatalf("no ack in time: %+v", res)
 	}
 	if f := readFrame(t, ws); f["type"] != "command" || f["id"] != "cmd_late" {
 		t.Fatalf("command frame %v", f)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"ack","id":"cmd_late","status":"failed","error":"jammed"}`)
-	edgeWaitFor(t, "late outcome", func() bool { return len(b.got()) == 1 })
-	if o := b.got()[0]; o.rechecked || o.res.Status != EdgeCommandFailed || o.res.Error != "jammed" {
-		t.Fatalf("late outcome %+v", o)
+	sendJSON(t, ws, `{"v":2,"type":"ack","id":"cmd_late","status":"failed","error":"jammed","recorded":false}`)
+	edgeWaitFor(t, "late report", func() bool { return len(b.reportsSnapshot()) == 1 })
+	if r := b.reportsSnapshot()[0]; r.Report != EdgeReportFailed || r.Error != "jammed" || r.Seq != 17 || r.Recorded == nil || *r.Recorded {
+		t.Fatalf("late report %+v", r)
 	}
 }
 
@@ -169,7 +138,7 @@ func TestEdgeDesiredRoute(t *testing.T) {
 	if code, out := post(http.MethodPost, path, edgeTestRelayTok, body); code != 200 || out != `{"resource_id":"res_relay1","sent":true}` {
 		t.Fatalf("online: %d %s", code, out)
 	}
-	if got := frameJSON(t, readFrame(t, ws)); got != `{"resource":"relay1","state":{"relay":true},"type":"desired","v":1}` {
+	if got := frameJSON(t, readFrame(t, ws)); got != `{"resource":"relay1","state":{"relay":true},"type":"desired","v":2}` {
 		t.Fatalf("desired frame %s", got)
 	}
 	// Another workspace's endpoint id, or a resource the connection does not have: not sent.

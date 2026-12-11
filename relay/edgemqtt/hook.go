@@ -52,6 +52,10 @@ func (h *hook) OnConnect(cl *mqtt.Client, pk packets.Packet) error {
 	if v5 {
 		notAuthorized = packets.ErrNotAuthorized
 	}
+	if h.b.relay.Draining() {
+		// Reliability spec section 7.1: the router drains; the device comes back after its backoff, on another task.
+		return refuse(packets.ErrServerUnavailable, "the router is draining")
+	}
 	if !pk.Connect.PasswordFlag || len(pk.Connect.Password) == 0 {
 		return refuse(notAuthorized, "no password (the endpoint key)")
 	}

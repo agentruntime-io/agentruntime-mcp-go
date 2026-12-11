@@ -78,15 +78,15 @@ func TestEdgeHostClientConformance(t *testing.T) {
 		t.Fatalf("connectivity %+v", c[0])
 	}
 
-	first := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	first := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Epoch: srv.EdgeEpoch("ep_conformance"), ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	if first.Status != EdgeCommandDone || string(first.Result) != `{"relay":true}` {
 		t.Fatalf("set_relay: %+v", first)
 	}
-	again := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	again := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Epoch: srv.EdgeEpoch("ep_conformance"), ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	if again.Status != first.Status || string(again.Result) != string(first.Result) {
 		t.Fatalf("repeated id answered differently: %+v vs %+v", again, first)
 	}
-	off := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`)})
+	off := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Epoch: srv.EdgeEpoch("ep_conformance"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`)})
 	if off.Status != EdgeCommandDone || string(off.Result) != `{"relay":false}` {
 		t.Fatalf("set_relay off: %+v", off)
 	}

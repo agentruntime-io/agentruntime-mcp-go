@@ -50,7 +50,7 @@ func (s *Server) classicClaim(kind, id string, c *Conn) {
 	}
 	ctx, cancel := edgeRegistryCtx()
 	defer cancel()
-	prev, err := reg.Claim(ctx, classicOwnerID(kind, id), c.ID)
+	prev, err := reg.Claim(ctx, classicOwnerID(kind, id), c.ID, 0)
 	if err != nil {
 		log.Printf("relay: %s %s: registry claim failed; serving it on this task only: %v", kind, id, err)
 		return

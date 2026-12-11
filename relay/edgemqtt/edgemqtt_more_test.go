@@ -28,7 +28,7 @@ func TestKeepaliveDrop(t *testing.T) {
 		t.Fatalf("connack %d", ack.ReasonCode)
 	}
 	c.subscribe(DownTopic("ep_1"))
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"hello","fw":"ka","capabilities":`+testCaps+`}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"hello","fw":"ka","capabilities":`+testCaps+`}`)
 	c.frameOf("welcome")
 	// No PINGREQ from here on.
 	c.expectEnd()
@@ -49,7 +49,7 @@ func TestKeepaliveKeepsConnectionNoPingFrames(t *testing.T) {
 		t.Fatalf("connack %d", ack.ReasonCode)
 	}
 	c.subscribe(DownTopic("ep_1"))
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"hello","fw":"ka","capabilities":`+testCaps+`}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"hello","fw":"ka","capabilities":`+testCaps+`}`)
 	c.frameOf("welcome")
 	end := time.Now().Add(3 * time.Second)
 	for time.Now().Before(end) {
@@ -119,12 +119,12 @@ func TestCrossTaskCommandToMQTTDevice(t *testing.T) {
 
 	res := make(chan relay.EdgeCommandResult, 1)
 	go func() {
-		res <- srvB.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{ID: "cmd_remote", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+		res <- srvB.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{Epoch: srvB.EdgeEpoch("ep_1"), ID: "cmd_remote", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	}()
 	if f := c.frameOf("command"); f["id"] != "cmd_remote" {
 		t.Fatalf("command frame %v", f)
 	}
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"ack","id":"cmd_remote","status":"done","result":{"via":"a"}}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"ack","id":"cmd_remote","status":"done","result":{"via":"a"}}`)
 	select {
 	case r := <-res:
 		if r.Status != relay.EdgeCommandDone || string(r.Result) != `{"via":"a"}` {

@@ -1,6 +1,7 @@
 // Package edgemqtt is the Edge MQTT transport (Phase 4 part A, monorepo docs/architecture/EDGE_PHASE4_SPEC.md):
 // an MQTT broker (mochi-mqtt server v2) embedded in the router. A device connects with a standard MQTT client
-// instead of a WebSocket and speaks the same v1 frames:
+// instead of a WebSocket and speaks the same frames (protocol v2 since the reliability spec; the topics keep
+// edge/v1, which names the topic layout, not the frame version):
 //
 //   - CONNECT: client id = the endpoint id, password = the endpoint key (are_…), username ignored. The key is
 //     checked with relay.Server.VerifyEdgeKey (same 60 s cache, fail closed). A bad key is refused "not
@@ -138,8 +139,8 @@ func New(srv *relay.Server, opts Options) (*Broker, error) {
 // Start starts the listeners. It returns at once.
 func (b *Broker) Start() error { return b.mq.Serve() }
 
-// Close stops the listeners and drops every MQTT client. Close edge sessions politely first
-// (relay.Server.CloseAllEdge) when the router stops.
+// Close stops the listeners and drops every MQTT client. When the router stops, drain the relay first
+// (relay.Server.Drain): it closes every edge session politely, MQTT ones included, and refuses new CONNECTs.
 func (b *Broker) Close() error { return b.mq.Close() }
 
 // Handler serves MQTT over WebSocket; nil when Options.WebSocket is off.

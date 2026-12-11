@@ -49,14 +49,19 @@ var (
 
 // Outbound frames. Field order puts v and type first, as the device library and conformance server write them.
 type edgeWelcomeFrame struct {
-	V          int                 `json:"v"`
-	Type       string              `json:"type"`
-	EndpointID string              `json:"endpoint_id"`
-	Accepted   map[string][]string `json:"accepted"`
-	Pending    map[string][]string `json:"pending"`
-	Limits     EdgeLimits          `json:"limits"`
-	Recheck    []string            `json:"recheck,omitempty"`
-	Queued     int                 `json:"queued"`
+	V           int                          `json:"v"`
+	Type        string                       `json:"type"`
+	EndpointID  string                       `json:"endpoint_id"`
+	Epoch       int64                        `json:"epoch"`
+	Generation  int64                        `json:"generation"`
+	Accepted    map[string][]string          `json:"accepted"`
+	Pending     map[string][]string          `json:"pending"`
+	Unavailable map[string]map[string]string `json:"unavailable,omitempty"`
+	Limits      EdgeLimits                   `json:"limits"`
+	Recheck     []EdgeRecheck                `json:"recheck,omitempty"`
+	RecheckMore bool                         `json:"recheck_more,omitempty"`
+	JournalAck  []int64                      `json:"journal_ack,omitempty"`
+	Queued      int                          `json:"queued"`
 }
 
 type edgeDesiredFrame struct {
@@ -70,18 +75,23 @@ type edgeCommandFrame struct {
 	V        int             `json:"v"`
 	Type     string          `json:"type"`
 	ID       string          `json:"id"`
+	Seq      int64           `json:"seq"`
+	Epoch    int64           `json:"epoch"`
 	Resource string          `json:"resource"`
 	Command  string          `json:"command"`
 	Args     json.RawMessage `json:"args"`
 	TTLMs    int64           `json:"ttl_ms"`
+	Journal  bool            `json:"journal,omitempty"`
+	Order    string          `json:"order,omitempty"`
 }
 
 type edgeErrorFrame struct {
-	V       int    `json:"v"`
-	Type    string `json:"type"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	ID      string `json:"id,omitempty"`
+	V            int    `json:"v"`
+	Type         string `json:"type"`
+	Code         string `json:"code"`
+	Message      string `json:"message"`
+	ID           string `json:"id,omitempty"`
+	RetryAfterMs int64  `json:"retry_after_ms,omitempty"`
 }
 
 type edgeSimpleFrame struct {
@@ -89,6 +99,13 @@ type edgeSimpleFrame struct {
 	Type   string `json:"type"`
 	ID     string `json:"id,omitempty"`
 	Reason string `json:"reason,omitempty"`
+}
+
+type edgeCloseFrame struct {
+	V                int    `json:"v"`
+	Type             string `json:"type"`
+	Reason           string `json:"reason"`
+	ReconnectAfterMs int64  `json:"reconnect_after_ms,omitempty"`
 }
 
 type edgeMCPRequest struct {
@@ -111,12 +128,42 @@ type edgeRes struct {
 // edgeLimits is an endpoint's budget; a replacing connection takes over its predecessor's.
 type edgeLimits struct {
 	mu      sync.Mutex
-	tokens  float64
-	at      time.Time
+	live    edgeBucket // live outbox records: 10/s, burst 50
+	replay  edgeBucket // replayed outbox records (replay: true): 20/s, burst 50
 	stateAt map[string]time.Time
 	// otaSecond and otaCount count ota_status frames in the current second (edgeOTAStatusPerSecond).
 	otaSecond int64
 	otaCount  int
+	// healthAt and healthDegraded are the last health frame forwarded and its degraded list (edgeHealthInterval).
+	healthAt       time.Time
+	healthDegraded string
+}
+
+// edgeBucket is a token bucket refilled by arrival time.
+type edgeBucket struct {
+	rate, burst, tokens float64
+	at                  time.Time
+}
+
+func newEdgeBucket(rate, burst float64, now time.Time) edgeBucket {
+	return edgeBucket{rate: rate, burst: burst, tokens: burst, at: now}
+}
+
+// take spends one token, allowing edgeEventSlack for arrival jitter; it reports the wait until a token is there
+// when it refuses.
+func (b *edgeBucket) take(at time.Time) (bool, time.Duration) {
+	if at.After(b.at) {
+		b.tokens += at.Sub(b.at).Seconds() * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.at = at
+	}
+	if b.tokens < 1-edgeEventSlack {
+		return false, time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
+	}
+	b.tokens--
+	return true, 0
 }
 
 // takeOTAStatus allows edgeOTAStatusPerSecond ota_status frames per wall-clock second.
@@ -134,24 +181,36 @@ func (l *edgeLimits) takeOTAStatus(at time.Time) bool {
 }
 
 func newEdgeLimits(now time.Time) *edgeLimits {
-	return &edgeLimits{tokens: EdgeEventBurst, at: now, stateAt: map[string]time.Time{}}
+	return &edgeLimits{live: newEdgeBucket(EdgeEventRate, EdgeEventBurst, now), replay: newEdgeBucket(EdgeReplayRate, EdgeReplayBurst, now),
+		stateAt: map[string]time.Time{}}
 }
 
-// takeEvent spends one event token: 10 per second, burst 50, refilled by arrival time.
+// takeEvent spends one live record token: 10 per second, burst 50.
 func (l *edgeLimits) takeEvent(at time.Time) bool {
+	ok, _ := l.takeRecord(false, at)
+	return ok
+}
+
+// takeRecord spends one token of the live or the replay bucket.
+func (l *edgeLimits) takeRecord(replay bool, at time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if at.After(l.at) {
-		l.tokens += at.Sub(l.at).Seconds() * EdgeEventRate
-		if l.tokens > EdgeEventBurst {
-			l.tokens = EdgeEventBurst
-		}
-		l.at = at
+	if replay {
+		return l.replay.take(at)
 	}
-	if l.tokens < 1-edgeEventSlack {
+	return l.live.take(at)
+}
+
+// takeHealth decides whether a health frame is forwarded: at most one every edgeHealthInterval per endpoint, except
+// that a change of the degraded list goes through once edgeHealthMinInterval has passed since the last one.
+func (l *edgeLimits) takeHealth(degraded string, at time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	since := at.Sub(l.healthAt)
+	if !l.healthAt.IsZero() && since < edgeHealthInterval && (degraded == l.healthDegraded || since < edgeHealthMinInterval) {
 		return false
 	}
-	l.tokens--
+	l.healthAt, l.healthDegraded = at, degraded
 	return true
 }
 
@@ -172,8 +231,14 @@ type edgeConn struct {
 	base *Conn
 	ep   EdgeEndpoint
 	lim  *edgeLimits
-	jobs chan func(context.Context)
 	done chan struct{} // closed when the read loop has ended
+
+	// jobs carries the backend calls of the connection, in order. enqueue and closeJobs take jobsMu, so a timer
+	// (event batches, recheck frames) can never send on the closed channel. jobsDone closes when the last job ran.
+	jobsMu     sync.Mutex
+	jobs       chan func(context.Context)
+	jobsClosed bool
+	jobsDone   chan struct{}
 
 	// mcpLimit is the largest mcp_request or mcp_response frame on this connection: EdgeMaxFrameBytes until a hello
 	// that asks for more is answered with a welcome accepting an mcp_server resource. Only the read loop raises it,
@@ -190,24 +255,36 @@ type edgeConn struct {
 	resources   map[string]*edgeRes // by key
 	byID        map[string]string   // resource id -> key
 	waiters     map[string][]chan EdgeCommandResult
+	stages      map[string]string // command id -> last stage frame, while a SendEdgeCommand waits for it
+	sent        map[string]int64  // command id -> seq of the commands sent on this connection (the last edgeSentMemory)
+	sentOrder   []string
 	lastSeen    time.Time
-	rechecked   map[string]bool // ids of the last welcome.recheck
-	sleepUntil  time.Time       // set by a sleep frame: the device said it sleeps until then (Phase 4 D9)
+	sleepUntil  time.Time // set by a sleep frame: the device said it sleeps until then (Phase 4 D9)
 	// Phase 5: keySlot is the verify answer's key slot, connectedAt when the session started, features the hello's
 	// device.features, rekeyID the rekey frame waiting for its ack (edge_rekey.go).
 	keySlot     string
 	connectedAt time.Time
 	features    []string
 	rekeyID     string
+	// Reliability (EDGE_RELIABILITY_SPEC.md): epoch and generation from the announce answer, boot and storage from
+	// the hello (storage also from health frames).
+	epoch      int64
+	generation int64
+	boot       int64
+	storage    json.RawMessage
+	recheck    *edgeRecheckState // the recheck frame waiting for answers (edge_reliability.go)
+	batch      edgeBatch         // outbox records waiting for the next Events call (edge_reliability.go)
 }
 
 func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
 	ep := EdgeEndpoint{TenantID: id.TenantID, EndpointID: id.EndpointID, ProjectID: id.ProjectID}
 	base := &Conn{ID: uuid.NewString(), Kind: "edge", TenantID: id.TenantID, InstanceID: id.EndpointID, LastSeen: time.Now(), Mux: NewRequestMultiplexer(0)}
 	attachEdgeWire(base, wire)
-	ec := &edgeConn{s: s, wire: wire, base: base, ep: ep, lim: newEdgeLimits(time.Now()), jobs: make(chan func(context.Context), edgeJobQueue), done: make(chan struct{}),
+	ec := &edgeConn{s: s, wire: wire, base: base, ep: ep, lim: newEdgeLimits(time.Now()), jobs: make(chan func(context.Context), edgeJobQueue),
+		jobsDone: make(chan struct{}), done: make(chan struct{}),
 		mcpSlots:  make(chan struct{}, s.edgeMCPConcurrency()),
 		resources: map[string]*edgeRes{}, byID: map[string]string{}, waiters: map[string][]chan EdgeCommandResult{},
+		stages: map[string]string{}, sent: map[string]int64{},
 		keySlot: id.KeySlot, connectedAt: time.Now()}
 	ec.mcpLimit.Store(EdgeMaxFrameBytes)
 	// Until the device's hello is answered, the verify answer's accepted resources are the ones known.
@@ -285,7 +362,6 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 		log.Printf("relay: edge endpoint %s reconnected; closing the previous session (replaced)", ec.ep.EndpointID)
 		go old.closeWithReason(EdgeCloseReplaced)
 	}
-	s.edgeClaim(ec)
 	if r, ok := wire.(EdgeWireRegistrar); ok {
 		r.EdgeRegistered()
 	}
@@ -310,7 +386,9 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 
 	helloTimer.Stop()
 	close(stopPing)
-	ec.markClosed()
+	ec.markClosed(EdgeUnknownConnectionLost, "the connection dropped after the command was sent")
+	ec.stopRecheck()
+	ec.flushBatch() // records read before the end still reach the backend; their acks go nowhere, so they come again
 	owned := t.unregister(ec)
 	if owned {
 		s.edgeRelease(ec)
@@ -319,18 +397,19 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 	ec.mu.Lock()
 	wasOnline := ec.online
 	wakeAt := ec.sleepUntil
+	epoch := ec.epoch
 	ec.mu.Unlock()
-	off := EdgeConnectivity{Status: EdgeOffline, Reason: reason, At: time.Now(), Transport: wire.Transport()}
+	off := EdgeConnectivity{Status: EdgeOffline, Reason: reason, At: time.Now(), Transport: wire.Transport(), Epoch: epoch}
 	if !wakeAt.IsZero() && (reason == "disconnect" || reason == "heartbeat_timeout" || reason == EdgeReasonSleep) {
 		off.Reason, off.WakeAt = EdgeReasonSleep, wakeAt
 	}
 	log.Printf("relay: edge endpoint %s disconnected (%s)", ec.ep.EndpointID, off.Reason)
 	if owned && wasOnline {
-		ec.jobs <- func(ctx context.Context) {
+		ec.enqueueWait(func(ctx context.Context) {
 			_ = ec.s.Config.EdgeBackend.Connectivity(ctx, ec.ep, off)
-		}
+		})
 	}
-	close(ec.jobs)
+	ec.closeJobs()
 }
 
 // readLoop reads frames until the wire ends and returns why it ended. A wire that owns keepalive gets no read
@@ -383,22 +462,50 @@ func (ec *edgeConn) pinger(every time.Duration, stop <-chan struct{}) {
 	}
 }
 
-// runJobs makes the backend calls of one connection in order (online, events, state, offline), off the read loop.
+// runJobs makes the backend calls of one connection in order (online, events, state, reports, offline), off the read
+// loop. Each call gets edgeBackendTimeout, cut short when a drain's flush window ends.
 func (ec *edgeConn) runJobs() {
+	defer close(ec.jobsDone)
 	for job := range ec.jobs {
-		ctx, cancel := context.WithTimeout(context.Background(), edgeBackendTimeout)
+		ctx, cancel := context.WithTimeout(ec.s.edgeJobBase(), edgeBackendTimeout)
 		job(ctx)
 		cancel()
 	}
 }
 
-// enqueue queues a backend call without blocking; false when the queue is full.
+// enqueue queues a backend call without blocking; false when the queue is full or closed.
 func (ec *edgeConn) enqueue(job func(context.Context)) bool {
+	ec.jobsMu.Lock()
+	defer ec.jobsMu.Unlock()
+	if ec.jobsClosed {
+		return false
+	}
 	select {
 	case ec.jobs <- job:
 		return true
 	default:
 		return false
+	}
+}
+
+// enqueueWait queues a backend call, waiting for room; false once the queue is closed.
+func (ec *edgeConn) enqueueWait(job func(context.Context)) bool {
+	ec.jobsMu.Lock()
+	defer ec.jobsMu.Unlock()
+	if ec.jobsClosed {
+		return false
+	}
+	ec.jobs <- job // runJobs drains the queue without jobsMu, so this cannot deadlock
+	return true
+}
+
+// closeJobs ends the job queue: runJobs runs what is queued and returns.
+func (ec *edgeConn) closeJobs() {
+	ec.jobsMu.Lock()
+	defer ec.jobsMu.Unlock()
+	if !ec.jobsClosed {
+		ec.jobsClosed = true
+		close(ec.jobs)
 	}
 }
 
@@ -408,10 +515,11 @@ func (ec *edgeConn) maybeReportSeen(now time.Time) {
 	if due {
 		ec.lastSeen = now
 	}
+	epoch, storage := ec.epoch, ec.storage
 	ec.mu.Unlock()
 	if due {
 		ec.enqueue(func(ctx context.Context) {
-			_ = ec.s.Config.EdgeBackend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeSeen, At: now})
+			_ = ec.s.Config.EdgeBackend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeSeen, At: now, Epoch: epoch, Storage: storage})
 		})
 	}
 }
@@ -426,12 +534,19 @@ func (ec *edgeConn) setCloseReason(reason string) {
 
 // closeWithReason sends the close frame, waits up to edgeCloseGrace for the device to hang up, ends the wire
 // politely (WebSocket close) and drops it. Commands still waiting get unknown once the read loop ends.
-func (ec *edgeConn) closeWithReason(reason string) {
+func (ec *edgeConn) closeWithReason(reason string) { ec.closeWithHint(reason, 0) }
+
+// closeWithHint is closeWithReason with reconnect_after_ms in the close frame when after > 0 (server_shutdown).
+func (ec *edgeConn) closeWithHint(reason string, after time.Duration) {
 	ec.setCloseReason(reason)
 	ec.mu.Lock()
 	ec.ready = false // no new commands or MCP calls on a closing socket
 	ec.mu.Unlock()
-	if ec.base.Send(mustJSON(edgeSimpleFrame{V: EdgeProtocolVersion, Type: "close", Reason: reason})) == nil {
+	frame := edgeCloseFrame{V: EdgeProtocolVersion, Type: "close", Reason: reason}
+	if after > 0 {
+		frame.ReconnectAfterMs = after.Milliseconds()
+	}
+	if ec.base.Send(mustJSON(frame)) == nil {
 		select {
 		case <-ec.done:
 		case <-time.After(edgeCloseGrace):
@@ -441,18 +556,37 @@ func (ec *edgeConn) closeWithReason(reason string) {
 	ec.base.Close()
 }
 
-// markClosed stops new commands and answers every waiting one with unknown: it was sent and the socket dropped.
-func (ec *edgeConn) markClosed() {
+// markClosed stops new commands and answers every waiting one with unknown and reason: it was sent and no ack came.
+func (ec *edgeConn) markClosed(reason, msg string) {
 	ec.mu.Lock()
 	ec.closed = true
+	ec.mu.Unlock()
+	ec.endWaiters(reason, msg)
+}
+
+// endWaiters answers every waiting command with unknown, keeping the last stage each one reached, and reports how
+// many there were.
+func (ec *edgeConn) endWaiters(reason, msg string) int {
+	ec.mu.Lock()
 	waiters := ec.waiters
+	stages := ec.stages
 	ec.waiters = map[string][]chan EdgeCommandResult{}
+	ec.stages = map[string]string{}
 	ec.mu.Unlock()
 	for id, chans := range waiters {
 		for _, ch := range chans {
-			deliverResult(ch, EdgeCommandResult{ID: id, Status: EdgeCommandUnknown, Error: "the connection dropped after the command was sent"})
+			deliverResult(ch, EdgeCommandResult{ID: id, Status: EdgeCommandUnknown, UnknownReason: reason, Stage: stages[id], Error: msg})
 		}
 	}
+	return len(waiters)
+}
+
+// inFlight counts the commands waiting for an ack and the MCP calls in progress on this connection.
+func (ec *edgeConn) inFlight() int {
+	ec.mu.Lock()
+	n := len(ec.waiters)
+	ec.mu.Unlock()
+	return n + len(ec.mcpSlots)
 }
 
 func deliverResult(ch chan EdgeCommandResult, r EdgeCommandResult) {
@@ -463,11 +597,26 @@ func deliverResult(ch chan EdgeCommandResult, r EdgeCommandResult) {
 }
 
 func (ec *edgeConn) sendError(code, message, id, frameType string) {
+	ec.sendErrorRetry(code, message, id, frameType, 0)
+}
+
+// sendErrorRetry is sendError with retry_after_ms (transient refusals of outbox records, section 2.3).
+func (ec *edgeConn) sendErrorRetry(code, message, id, frameType string, retryAfter time.Duration) {
 	if frameType != "" {
 		log.Printf("relay: edge endpoint %s refused a %s frame: %s", ec.ep.EndpointID, frameType, code)
 	}
-	_ = ec.base.Send(mustJSON(edgeErrorFrame{V: EdgeProtocolVersion, Type: "error", Code: code, Message: message, ID: id}))
+	_ = ec.base.Send(mustJSON(edgeErrorFrame{V: EdgeProtocolVersion, Type: "error", Code: code, Message: message, ID: id, RetryAfterMs: retryAfter.Milliseconds()}))
 }
+
+// sessionEpoch is the connection's epoch (0 before the first welcome).
+func (ec *edgeConn) sessionEpoch() int64 {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	return ec.epoch
+}
+
+// pushable reports whether the platform may push to this connection now: ready, and the router is not draining.
+func (ec *edgeConn) pushable() bool { return ec.isReady() && !ec.s.Draining() }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Inbound frames.
@@ -544,7 +693,12 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 	id, _ := rawString(m["id"])
 	var v int
 	if json.Unmarshal(m["v"], &v) != nil || v != EdgeProtocolVersion {
-		ec.sendError("unsupported_version", "v must be 1", id, typ)
+		ec.sendError("unsupported_version", fmt.Sprintf("v must be %d", EdgeProtocolVersion), id, typ)
+		if typ == "hello" {
+			// Section 13: an old client is told once and dropped; it must be updated to talk to this platform.
+			ec.setCloseReason("unsupported_version")
+			ec.base.Close()
+		}
 		return
 	}
 	switch typ {
@@ -556,6 +710,14 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 		_ = ec.base.Send(mustJSON(edgeSimpleFrame{V: EdgeProtocolVersion, Type: "pong", ID: id}))
 	case "ack":
 		ec.onAck(m, id)
+	case "stage":
+		ec.onStage(m, id)
+	case "outcome":
+		ec.onOutcome(m, id)
+	case "events_dropped":
+		ec.onEventsDropped(m, id, at)
+	case "health":
+		ec.onHealth(m, id, at)
 	case "rekey_ack":
 		ec.onRekeyAck(id)
 	case "ota_status":
@@ -612,6 +774,11 @@ func truncate(s string, n int) string {
 }
 
 func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
+	if ec.s.Draining() {
+		// A session that connected just before the drain began gets no epoch: back off and come again elsewhere.
+		go ec.closeWithHint(EdgeCloseServerShutdown, ec.s.edgeReconnectHint())
+		return
+	}
 	fw, ok := rawString(m["fw"])
 	if !ok || len(fw) > edgeMaxFirmwareBytes {
 		ec.sendError("invalid_hello", "fw must be a string of at most 200 bytes", id, "hello")
@@ -625,6 +792,11 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	device, features, derr := parseEdgeDevice(m["device"])
 	if derr != nil {
 		ec.sendError("invalid_hello", derr.Error(), id, "hello")
+		return
+	}
+	dv, verr := parseEdgeDeviceV2(device)
+	if verr != nil {
+		ec.sendError("invalid_hello", verr.Error(), id, "hello")
 		return
 	}
 	otaResult, omsg := helloOTAResult(m["ota"])
@@ -649,6 +821,9 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 		ec.sendError(code, refusal.Message, id, "hello")
 		return
 	}
+	if err == nil && (w.Epoch <= 0 || w.Generation <= 0) {
+		err = errors.New("the announce answer has no epoch or generation")
+	}
 	if err != nil {
 		log.Printf("relay: edge endpoint %s: announce failed: %v", ec.ep.EndpointID, err)
 		ec.sendError("unavailable", "the platform cannot take the announcement now; reconnect later", id, "")
@@ -659,11 +834,21 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.mu.Lock()
 	ec.fw = fw
 	ec.features = features
+	ec.boot = dv.Boot
+	if dv.Storage != nil {
+		ec.storage = dv.Storage
+	}
 	ec.mu.Unlock()
+	ec.stopRecheck() // a re-hello starts a new session: the old one's recheck frame is no longer answered there
 	ec.setMCPLimit(ec.negotiateMCPLimit(m["limits"], w))
 	rekey, offer := w.Rekey, w.OTA
 	w.Rekey, w.OTA = nil, nil
-	if err := ec.applyWelcome(w); err != nil {
+	// The registry claim carries the session's epoch, so it is made once the announce answered (section 8.4), and
+	// before the welcome goes out: by the time the device hears welcome, every task routes to this session.
+	if !ec.s.edgeClaim(ec, w.Epoch) {
+		return // a newer session of the endpoint holds it on another task: this one is closing (replaced)
+	}
+	if err := ec.applyWelcome(w, true); err != nil {
 		return
 	}
 	if rekey != nil {
@@ -681,9 +866,10 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.lastSeen = time.Now()
 	ec.mu.Unlock()
 	if first {
-		ec.jobs <- func(ctx context.Context) {
-			_ = backend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOnline, FirmwareVersion: fw, At: time.Now(), Transport: ec.wire.Transport(), Device: device})
-		}
+		epoch := w.Epoch
+		ec.enqueueWait(func(ctx context.Context) {
+			_ = backend.Connectivity(ctx, ec.ep, EdgeConnectivity{Status: EdgeOnline, FirmwareVersion: fw, At: time.Now(), Transport: ec.wire.Transport(), Device: device, Epoch: epoch})
+		})
 	}
 }
 
@@ -710,8 +896,10 @@ func (ec *edgeConn) negotiateMCPLimit(raw json.RawMessage, w EdgeWelcome) int {
 }
 
 // applyWelcome installs the accepted resources, sends welcome and marks the connection ready. The welcome's
-// limits are this connection's: a welcome pushed later keeps the MCP frame limit set at hello.
-func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
+// limits are this connection's: a welcome pushed later keeps the MCP frame limit set at hello. announce is true for
+// the announce answer: it sets the session's epoch and generation and carries the first recheck batch and the
+// journal_ack list; a pushed welcome keeps the connection's epoch and generation and carries neither.
+func (ec *edgeConn) applyWelcome(w EdgeWelcome, announce bool) error {
 	kept, dropped := ec.transportResources(w.Resources)
 	w.Resources = kept
 	ec.setResources(w.Resources)
@@ -731,22 +919,22 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 		sort.Strings(names)
 		accepted[key] = names
 	}
+	if announce {
+		ec.epoch, ec.generation = w.Epoch, w.Generation
+	}
+	epoch, generation := ec.epoch, ec.generation
 	ec.mu.Unlock()
-	recheck := make([]string, 0, len(w.Recheck))
-	seen := map[string]bool{}
-	for _, id := range w.Recheck {
-		if id = strings.TrimSpace(id); id != "" && !seen[id] {
-			seen[id] = true
-			recheck = append(recheck, id)
+	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Epoch: epoch, Generation: generation,
+		Accepted: accepted, Pending: pending, Unavailable: w.Unavailable, Limits: ec.welcomeLimits(), Queued: max(w.Queued, 0)}
+	var recheck []EdgeRecheck
+	if announce {
+		recheck = cleanRecheck(w.Recheck)
+		frame.Recheck, frame.RecheckMore = recheck, w.RecheckMore && len(recheck) > 0
+		frame.JournalAck = w.JournalAck
+		if len(recheck) > 0 {
+			ec.trackRecheck(recheck, frame.RecheckMore, false) // before the frame goes out: the answers may come at once
 		}
 	}
-	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Accepted: accepted, Pending: pending,
-		Limits: EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit()}, Recheck: recheck, Queued: max(w.Queued, 0)}
-	ec.mu.Lock()
-	if len(recheck) > 0 {
-		ec.rechecked = seen
-	}
-	ec.mu.Unlock()
 	if err := ec.base.Send(mustJSON(frame)); err != nil {
 		return err
 	}
@@ -770,6 +958,12 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome) error {
 		}
 	}
 	return nil
+}
+
+// welcomeLimits is the welcome frame's limits object.
+func (ec *edgeConn) welcomeLimits() EdgeLimits {
+	return EdgeLimits{MCPFrameBytes: ec.mcpFrameLimit(), EventsPerS: int(EdgeEventRate), EventBurst: int(EdgeEventBurst),
+		ReplayPerS: int(EdgeReplayRate), ReplayBurst: int(EdgeReplayBurst), EventWindow: EdgeEventWindow}
 }
 
 // sendDesired sends a desired frame for an accepted resource. The state must be a JSON object.
@@ -905,122 +1099,17 @@ func (ec *edgeConn) resource(key string) *edgeRes {
 	return ec.resources[key]
 }
 
-func (ec *edgeConn) onEvent(m map[string]json.RawMessage, id string, at time.Time) {
-	if !ec.isReady() {
-		ec.sendError("not_ready", "send hello and wait for welcome first", id, "event")
-		return
-	}
-	if !ec.lim.takeEvent(at) {
-		ec.sendError("rate_limited", "over 10 events per second (burst 50)", id, "event")
-		return
-	}
-	resource, ok1 := rawString(m["resource"])
-	name, ok2 := rawString(m["event"])
-	key, ok3 := rawString(m["key"])
-	if !ok1 || !ok2 || !ok3 || len(key) > edgeMaxEventKeyBytes {
-		ec.sendError("invalid_event", "resource, event and key must be strings; key at most 256 bytes", id, "event")
-		return
-	}
-	r := ec.resource(resource)
-	if r == nil {
-		ec.sendError("unknown_resource", "resource not accepted", id, "event")
-		return
-	}
-	schema, declared := r.events[name]
-	if !declared {
-		ec.sendError("unknown_event", "event not declared", id, "event")
-		return
-	}
-	if err := r.eventErrs[name]; err != nil {
-		ec.sendError("invalid_payload", "the event's payload_schema cannot be checked", id, "event")
-		return
-	}
-	payload := m["payload"]
-	if absentJSON(payload) {
-		payload = json.RawMessage(`{}`)
-	}
-	if err := validateEdgeJSON(schema, payload); err != nil {
-		ec.sendError("invalid_payload", truncate(err.Error(), 500), id, "event")
-		return
-	}
-	ev := EdgeEvent{ResourceID: r.r.ID, Resource: resource, Event: name, Key: key, Payload: payload, ReceivedAt: at}
-	if key != "" {
-		ev.EventKey = ec.ep.EndpointID + ":" + key
-	} else {
-		ev.EventKey = ec.ep.EndpointID + ":relay-" + uuid.NewString()
-	}
-	if !ec.enqueue(func(ctx context.Context) {
-		if err := ec.s.Config.EdgeBackend.Event(ctx, ec.ep, ev); err != nil {
-			ec.backendRefused(err, id, "event")
-		}
-	}) {
-		ec.sendError("busy", "too many frames waiting; slow down", id, "event")
-	}
-}
-
-func (ec *edgeConn) onState(m map[string]json.RawMessage, id string, at time.Time) {
-	if !ec.isReady() {
-		ec.sendError("not_ready", "send hello and wait for welcome first", id, "state")
-		return
-	}
-	resource, ok := rawString(m["resource"])
-	if !ok {
-		ec.sendError("invalid_state", "resource must be a string", id, "state")
-		return
-	}
-	r := ec.resource(resource)
-	if r == nil {
-		ec.sendError("unknown_resource", "resource not accepted", id, "state")
-		return
-	}
-	if !ec.lim.takeState(resource, at) {
-		ec.sendError("rate_limited", "at most 1 state update per second per resource", id, "state")
-		return
-	}
-	state := m["state"]
-	switch {
-	case absentJSON(r.r.Capabilities.StateSchema):
-		ec.sendError("invalid_state", "the resource declares no state_schema", id, "state")
-		return
-	case r.stateErr != nil:
-		ec.sendError("invalid_state", "the resource's state_schema cannot be checked", id, "state")
-		return
-	case absentJSON(state):
-		ec.sendError("invalid_state", "state is missing", id, "state")
-		return
-	}
-	if err := validateEdgeJSON(r.state, state); err != nil {
-		ec.sendError("invalid_state", truncate(err.Error(), 500), id, "state")
-		return
-	}
-	st := EdgeState{ResourceID: r.r.ID, Resource: resource, State: state, ReceivedAt: at}
-	if !ec.enqueue(func(ctx context.Context) {
-		if err := ec.s.Config.EdgeBackend.State(ctx, ec.ep, st); err != nil {
-			ec.backendRefused(err, id, "state")
-		}
-	}) {
-		ec.sendError("busy", "too many frames waiting; slow down", id, "state")
-	}
-}
-
-// backendRefused tells the device that an event or state did not go through.
-func (ec *edgeConn) backendRefused(err error, id, frameType string) {
-	var refusal *EdgeRefusal
-	if errors.As(err, &refusal) && refusal.Code != "" {
-		ec.sendError(refusal.Code, refusal.Message, id, frameType)
-		return
-	}
-	log.Printf("relay: edge endpoint %s: %s not delivered: %v", ec.ep.EndpointID, frameType, err)
-	ec.sendError("unavailable", "the platform could not take this "+frameType+"; it was dropped", id, frameType)
-}
-
+// onAck takes an ack: it answers the waiting SendEdgeCommand, or (nobody waits: a late ack, an ack on a later
+// connection, an ack after a recheck) goes to the backend as a report, with journal_ack when control retires it.
 func (ec *edgeConn) onAck(m map[string]json.RawMessage, id string) {
 	status, _ := rawString(m["status"])
-	if id == "" || (status != EdgeCommandDone && status != EdgeCommandFailed) {
-		ec.sendError("invalid_ack", "an ack needs the command's id and status done or failed", id, "ack")
+	replayed, ok1 := rawBool(m["replayed"])
+	recorded, ok2 := rawOptBool(m["recorded"])
+	if id == "" || (status != EdgeCommandDone && status != EdgeCommandFailed) || !ok1 || !ok2 {
+		ec.sendError("invalid_ack", "an ack needs the command's id and status done or failed; replayed and recorded are booleans", id, "ack")
 		return
 	}
-	res := EdgeCommandResult{ID: id, Status: status}
+	res := EdgeCommandResult{ID: id, Status: status, Replayed: replayed, Recorded: recorded}
 	if !absentJSON(m["result"]) {
 		res.Result = m["result"]
 	}
@@ -1031,33 +1120,50 @@ func (ec *edgeConn) onAck(m map[string]json.RawMessage, id string) {
 			res.Error = string(raw)
 		}
 	}
+	seq := ec.seqOf(id) // before the recheck frame that may name it is done
+	ec.recheckAnswered(id)
+	edgeFault(EdgeFaultAck, ec, id) // boundary 8: the router got the ack (build tag edgefault)
 	if ec.deliver(id, res) {
 		return
 	}
-	ec.mu.Lock()
-	rechecked := ec.rechecked[id]
-	delete(ec.rechecked, id)
-	ec.mu.Unlock()
-	ob, ok := ec.s.Config.EdgeBackend.(EdgeOutcomeBackend)
-	if !ok {
-		log.Printf("relay: edge endpoint %s: ack for %s, which nobody waits for (late or repeated; rechecked=%v)", ec.ep.EndpointID, truncate(id, 64), rechecked)
-		return
-	}
-	// The outcome of a command whose caller was answered unknown, or that welcome.recheck asked about.
-	queued := ec.enqueue(func(ctx context.Context) {
-		if err := ob.CommandOutcome(ctx, ec.ep, res, rechecked); err != nil {
-			log.Printf("relay: edge endpoint %s: outcome of %s not recorded: %v", ec.ep.EndpointID, truncate(id, 64), err)
-		}
-	})
-	if !queued {
-		log.Printf("relay: edge endpoint %s: outcome of %s dropped (job queue full)", ec.ep.EndpointID, truncate(id, 64))
-	}
+	ec.report(EdgeCommandReport{ID: id, Seq: seq, Report: status, Result: res.Result, Error: res.Error, Recorded: recorded}, "ack")
 }
 
-// onDeviceError takes an error frame from the device: one naming a waiting command fails it with the code.
+// onStage takes a stage frame of a journal-tracked command: a waiting SendEdgeCommand keeps waiting and remembers
+// the stage, and the stage is reported to the backend.
+func (ec *edgeConn) onStage(m map[string]json.RawMessage, id string) {
+	if !ec.isReady() {
+		ec.sendError("not_ready", "send hello and wait for welcome first", id, "stage")
+		return
+	}
+	stage, ok := rawString(m["stage"])
+	if id == "" || !ok || (stage != EdgeStageReceived && stage != EdgeStageExecuting) {
+		ec.sendError("invalid_stage", "a stage frame needs the command's id and stage received or executing", id, "stage")
+		return
+	}
+	ec.mu.Lock()
+	if _, waiting := ec.waiters[id]; waiting {
+		ec.stages[id] = stage
+	}
+	ec.mu.Unlock()
+	seq := ec.seqOf(id)
+	ec.recheckAnswered(id)
+	ec.report(EdgeCommandReport{ID: id, Seq: seq, Report: stage}, "stage")
+}
+
+// onDeviceError takes an error frame from the device. A refusal code (section 2.3) means the command named was not
+// executed: it is reported (refused) and answers a waiting call failed with NotExecuted. Any other error naming a
+// waiting command fails it with the code.
 func (ec *edgeConn) onDeviceError(m map[string]json.RawMessage, id string) {
 	code, _ := rawString(m["code"])
 	msg, _ := rawString(m["message"])
+	if id != "" && edgeDeviceRefusals[code] {
+		seq := ec.seqOf(id)
+		ec.recheckAnswered(id)
+		ec.deliver(id, EdgeCommandResult{ID: id, Status: EdgeCommandFailed, Code: code, Error: msg, NotExecuted: true})
+		ec.report(EdgeCommandReport{ID: id, Seq: seq, Report: EdgeReportRefused, Code: code, Error: msg}, "refusal")
+		return
+	}
 	if id != "" && ec.deliver(id, EdgeCommandResult{ID: id, Status: EdgeCommandFailed, Code: code, Error: msg}) {
 		return
 	}
@@ -1068,6 +1174,7 @@ func (ec *edgeConn) deliver(id string, res EdgeCommandResult) bool {
 	ec.mu.Lock()
 	chans := ec.waiters[id]
 	delete(ec.waiters, id)
+	delete(ec.stages, id)
 	ec.mu.Unlock()
 	for _, ch := range chans {
 		deliverResult(ch, res)
@@ -1075,9 +1182,11 @@ func (ec *edgeConn) deliver(id string, res EdgeCommandResult) bool {
 	return len(chans) > 0
 }
 
-func (ec *edgeConn) dropWaiter(id string, ch chan EdgeCommandResult) {
+// dropWaiter removes ch from the waiters of id and returns the last stage id reached.
+func (ec *edgeConn) dropWaiter(id string, ch chan EdgeCommandResult) string {
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
+	stage := ec.stages[id]
 	list := ec.waiters[id]
 	for i, c := range list {
 		if c == ch {
@@ -1087,9 +1196,36 @@ func (ec *edgeConn) dropWaiter(id string, ch chan EdgeCommandResult) {
 	}
 	if len(list) == 0 {
 		delete(ec.waiters, id)
+		delete(ec.stages, id)
 	} else {
 		ec.waiters[id] = list
 	}
+	return stage
+}
+
+// rememberSent records the seq of a command sent on this connection, for reports about it that name only its id.
+func (ec *edgeConn) rememberSentLocked(id string, seq int64) {
+	if _, ok := ec.sent[id]; !ok {
+		ec.sentOrder = append(ec.sentOrder, id)
+		if len(ec.sentOrder) > edgeSentMemory {
+			delete(ec.sent, ec.sentOrder[0])
+			ec.sentOrder = ec.sentOrder[1:]
+		}
+	}
+	ec.sent[id] = seq
+}
+
+// seqOf is the seq of a command sent on this connection or named by its recheck frame, 0 when unknown.
+func (ec *edgeConn) seqOf(id string) int64 {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if seq, ok := ec.sent[id]; ok {
+		return seq
+	}
+	if ec.recheck != nil {
+		return ec.recheck.seqs[id]
+	}
+	return 0
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1117,6 +1253,13 @@ func (ec *edgeConn) sendCommand(ctx context.Context, cmd EdgeCommand) EdgeComman
 	if !json.Valid(args) {
 		return fail("invalid_args", "args must be JSON")
 	}
+	if cmd.Order != "" && cmd.Order != EdgeOrderLatest {
+		return fail("invalid_order", `order must be empty or "latest"`)
+	}
+	ttl := cmd.TTL
+	if ttl <= 0 {
+		ttl = timeout
+	}
 
 	ec.mu.Lock()
 	key := cmd.Resource
@@ -1128,6 +1271,10 @@ func (ec *edgeConn) sendCommand(ctx context.Context, cmd EdgeCommand) EdgeComman
 	case ec.closed || !ec.ready:
 		ec.mu.Unlock()
 		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Error: "the endpoint is not connected"}
+	case cmd.Epoch != ec.epoch:
+		ec.mu.Unlock()
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Code: EdgeCodeStaleSession,
+			Error: fmt.Sprintf("the command is for session %d; the endpoint's connection is session %d", cmd.Epoch, ec.epoch)}
 	case r == nil:
 		ec.mu.Unlock()
 		return fail("unknown_resource", "the resource is not an accepted resource of this endpoint")
@@ -1136,19 +1283,27 @@ func (ec *edgeConn) sendCommand(ctx context.Context, cmd EdgeCommand) EdgeComman
 		ec.mu.Unlock()
 		return fail("unknown_command", "the command is not accepted for this resource")
 	}
-	frame, err := json.Marshal(edgeCommandFrame{V: EdgeProtocolVersion, Type: "command", ID: cmd.ID, Resource: key, Command: cmd.Command, Args: args, TTLMs: timeout.Milliseconds()})
+	if cmd.TTL > 0 && ttl < edgeMinAdmission {
+		ec.mu.Unlock()
+		// Section 3.5: too little time left to admit it; expire it instead of sending.
+		ec.report(EdgeCommandReport{ID: cmd.ID, Seq: cmd.Seq, Report: EdgeReportExpired}, "expiry")
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandFailed, Code: "expired", NotExecuted: true, Error: "less than 500 ms left to the dispatch deadline"}
+	}
+	frame, err := json.Marshal(edgeCommandFrame{V: EdgeProtocolVersion, Type: "command", ID: cmd.ID, Seq: cmd.Seq, Epoch: cmd.Epoch, Resource: key,
+		Command: cmd.Command, Args: args, TTLMs: ttl.Milliseconds(), Journal: cmd.Journal, Order: cmd.Order})
 	if err != nil || len(frame) > EdgeMaxFrameBytes {
 		ec.mu.Unlock()
 		return fail("frame_too_large", "the command frame would be over 64 KB")
 	}
 	ch := make(chan EdgeCommandResult, 1)
 	ec.waiters[cmd.ID] = append(ec.waiters[cmd.ID], ch)
+	ec.rememberSentLocked(cmd.ID, cmd.Seq)
 	ec.mu.Unlock()
 
 	if err := ec.base.Send(frame); err != nil {
 		// A failed write may still have reached the device in part: the outcome is unknown.
-		ec.dropWaiter(cmd.ID, ch)
-		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, Error: "sending the command failed: " + err.Error()}
+		stage := ec.dropWaiter(cmd.ID, ch)
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, UnknownReason: EdgeUnknownConnectionLost, Stage: stage, Error: "sending the command failed: " + err.Error()}
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1156,10 +1311,10 @@ func (ec *edgeConn) sendCommand(ctx context.Context, cmd EdgeCommand) EdgeComman
 	case res := <-ch:
 		return res
 	case <-timer.C:
-		ec.dropWaiter(cmd.ID, ch)
-		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, Error: fmt.Sprintf("no ack within %s", timeout)}
+		stage := ec.dropWaiter(cmd.ID, ch)
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, UnknownReason: EdgeUnknownNoAck, Stage: stage, Error: fmt.Sprintf("no ack within %s", timeout)}
 	case <-ctx.Done():
-		ec.dropWaiter(cmd.ID, ch)
-		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, Error: "stopped waiting: " + ctx.Err().Error()}
+		stage := ec.dropWaiter(cmd.ID, ch)
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandUnknown, UnknownReason: EdgeUnknownNoAck, Stage: stage, Error: "stopped waiting: " + ctx.Err().Error()}
 	}
 }

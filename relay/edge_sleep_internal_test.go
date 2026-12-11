@@ -27,17 +27,17 @@ func TestEdgeSleepFrame(t *testing.T) {
 		t.Fatalf("online transport %q, want ws", c[0].Transport)
 	}
 
-	for _, bad := range []string{`{"v":1,"type":"sleep"}`, `{"v":1,"type":"sleep","for_s":0}`, `{"v":1,"type":"sleep","for_s":1.5}`,
-		`{"v":1,"type":"sleep","for_s":"60"}`, `{"v":1,"type":"sleep","for_s":604801}`} {
+	for _, bad := range []string{`{"v":2,"type":"sleep"}`, `{"v":2,"type":"sleep","for_s":0}`, `{"v":2,"type":"sleep","for_s":1.5}`,
+		`{"v":2,"type":"sleep","for_s":"60"}`, `{"v":2,"type":"sleep","for_s":604801}`} {
 		sendJSON(t, ws, bad)
 		expectError(t, ws, "invalid_sleep")
 	}
 
 	before := time.Now()
-	sendJSON(t, ws, `{"v":1,"type":"sleep","for_s":120}`)
+	sendJSON(t, ws, `{"v":2,"type":"sleep","for_s":120}`)
 	// After the sleep frame the endpoint takes no new commands: callers get not_connected and queue.
 	edgeWaitFor(t, "not ready", func() bool { return !srv.EdgeConnected("ep_1") })
-	res := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{ID: "cmd_1", Resource: "relay1", Command: "set_relay", Args: []byte(`{"on":true}`)})
+	res := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), ID: "cmd_1", Resource: "relay1", Command: "set_relay", Args: []byte(`{"on":true}`)})
 	if res.Status != EdgeCommandNotConnected {
 		t.Fatalf("command to a sleeping device: %+v", res)
 	}
@@ -60,6 +60,6 @@ func TestEdgeSleepBeforeWelcomeRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"sleep","for_s":60}`)
+	sendJSON(t, ws, `{"v":2,"type":"sleep","for_s":60}`)
 	expectError(t, ws, "not_ready")
 }

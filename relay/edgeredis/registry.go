@@ -3,8 +3,12 @@
 //
 // Keys (prefix "edge:" by default):
 //
-//	edge:conn:{endpoint_id}   "{task_id} {conn_id}" of the task holding the endpoint's socket; 30 s TTL, refreshed
-//	                          every 10 s while the socket lives, deleted on close only by its holder
+//	edge:conn:{endpoint_id}   "{task_id} {conn_id} {epoch}" of the task holding the endpoint's socket and the
+//	                          session's epoch; written after the welcome; 30 s TTL, refreshed every 10 s while the
+//	                          socket lives, deleted on close only by its holder
+//	edge:epoch:{endpoint_id}  the highest session epoch claimed for the endpoint (24 h TTL, refreshed by its
+//	                          holder): a claim with a lower epoch is refused, and an expired owner key is claimed
+//	                          again only by the session whose epoch this is (reliability spec section 8.4)
 //	edge:mcp:{resource_id}    "{endpoint_id} {task_id} {conn_id}" serving an mcp_server resource; same TTL and
 //	                          refresh
 //	edge:conn:mcp:{instance_id}, edge:conn:harness:{worker_id}
@@ -77,9 +81,13 @@ type Registry struct {
 }
 
 type claim struct {
-	conn string
-	mcp  []string
+	conn  string
+	epoch int64
+	mcp   []string
 }
+
+// EpochTTL is how long the endpoint's epoch mark lives without a refresh.
+const EpochTTL = 24 * time.Hour
 
 // envelope is what travels on the channels.
 type envelope struct {
@@ -121,9 +129,10 @@ func New(o Options) (*Registry, error) {
 		owned: map[string]*claim{}, waiters: map[string]chan relay.EdgeForwardReply{}, stop: make(chan struct{})}, nil
 }
 
-func (r *Registry) connKey(endpointID string) string { return r.prefix + "conn:" + endpointID }
-func (r *Registry) mcpKey(resourceID string) string  { return r.prefix + "mcp:" + resourceID }
-func (r *Registry) taskChannel(task string) string   { return r.prefix + "task:" + task }
+func (r *Registry) connKey(endpointID string) string  { return r.prefix + "conn:" + endpointID }
+func (r *Registry) epochKey(endpointID string) string { return r.prefix + "epoch:" + endpointID }
+func (r *Registry) mcpKey(resourceID string) string   { return r.prefix + "mcp:" + resourceID }
+func (r *Registry) taskChannel(task string) string    { return r.prefix + "task:" + task }
 func (r *Registry) replyChannel(task, id string) string {
 	return r.prefix + "reply:" + task + ":" + id
 }
@@ -230,15 +239,44 @@ func (r *Registry) Close() error {
 // ---------------------------------------------------------------------------------------------------------------
 // Ownership.
 
-// Claim sets the owner key to this task's connection and returns the previous value.
-func (r *Registry) Claim(ctx context.Context, endpointID, connID string) (relay.EdgeOwner, error) {
-	me := relay.EdgeOwner{TaskID: r.task, ConnID: connID}.String()
-	prev, err := r.rdb.SetArgs(ctx, r.connKey(endpointID), me, redis.SetArgs{TTL: r.ttl, Get: true}).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return relay.EdgeOwner{}, err
+// claimScript sets KEYS[1] (the owner key) to ARGV[1] for ARGV[2] ms and returns {1, previous value}, unless
+// KEYS[2] (the epoch mark) is above ARGV[3]: then it returns {0, current value}. It raises the mark to ARGV[3] for
+// ARGV[4] ms.
+var claimScript = redis.NewScript(`
+local mark = tonumber(redis.call('GET', KEYS[2]) or '0')
+local epoch = tonumber(ARGV[3])
+local prev = redis.call('GET', KEYS[1]) or ''
+if epoch < mark then return {0, prev} end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
+return {1, prev}`)
+
+// Claim sets the owner key to this task's connection and returns the previous value. With epoch > 0 it refuses
+// (relay.ErrEdgeStaleClaim) when the endpoint's epoch mark is higher, and raises the mark otherwise.
+func (r *Registry) Claim(ctx context.Context, endpointID, connID string, epoch int64) (relay.EdgeOwner, error) {
+	me := relay.EdgeOwner{TaskID: r.task, ConnID: connID, Epoch: epoch}.String()
+	var prev string
+	if epoch <= 0 {
+		v, err := r.rdb.SetArgs(ctx, r.connKey(endpointID), me, redis.SetArgs{TTL: r.ttl, Get: true}).Result()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return relay.EdgeOwner{}, err
+		}
+		prev = v
+	} else {
+		res, err := claimScript.Run(ctx, r.rdb, []string{r.connKey(endpointID), r.epochKey(endpointID)}, me, r.ttl.Milliseconds(), epoch, EpochTTL.Milliseconds()).Slice()
+		if err != nil {
+			return relay.EdgeOwner{}, err
+		}
+		if len(res) != 2 {
+			return relay.EdgeOwner{}, fmt.Errorf("edgeredis: claim answered %v", res)
+		}
+		prev, _ = res[1].(string)
+		if ok, _ := res[0].(int64); ok == 0 {
+			return relay.ParseEdgeOwner(prev), relay.ErrEdgeStaleClaim
+		}
 	}
 	r.mu.Lock()
-	r.owned[endpointID] = &claim{conn: connID}
+	r.owned[endpointID] = &claim{conn: connID, epoch: epoch}
 	r.mu.Unlock()
 	return relay.ParseEdgeOwner(prev), nil
 }
@@ -246,16 +284,27 @@ func (r *Registry) Claim(ctx context.Context, endpointID, connID string) (relay.
 // releaseScript deletes KEYS[1] only while it holds ARGV[1].
 var releaseScript = redis.NewScript(`if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`)
 
+// releaseOwnerScript deletes the owner key KEYS[1] only while it holds ARGV[1] ("{task} {conn}"), with or without an
+// epoch after it.
+var releaseOwnerScript = redis.NewScript(`
+local v = redis.call('GET', KEYS[1])
+if v == false then return 0 end
+if v == ARGV[1] or string.sub(v, 1, string.len(ARGV[1]) + 1) == ARGV[1] .. ' ' then return redis.call('DEL', KEYS[1]) end
+return 0`)
+
 // refreshScript renews KEYS[1] while it holds ARGV[1], and claims it again when it expired meanwhile (the socket is
-// still here); 0 when another task holds it now.
+// still here), but only while the endpoint's epoch mark KEYS[2] is still ARGV[3] (epoch 0: no mark); 0 when another
+// task or a newer session holds it now. It renews the mark too.
 var refreshScript = redis.NewScript(`
 local v = redis.call('GET', KEYS[1])
 if v == false then
+  if ARGV[3] ~= '0' and redis.call('GET', KEYS[2]) ~= ARGV[3] then return 0 end
   redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-  return 1
+else
+  if v ~= ARGV[1] then return 0 end
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
-if v ~= ARGV[1] then return 0 end
-redis.call('PEXPIRE', KEYS[1], ARGV[2])
+if ARGV[3] ~= '0' and redis.call('GET', KEYS[2]) == ARGV[3] then redis.call('PEXPIRE', KEYS[2], ARGV[4]) end
 return 1`)
 
 // Release drops the claim while this connection holds it, and the mcp_server index entries it wrote.
@@ -267,7 +316,7 @@ func (r *Registry) Release(ctx context.Context, endpointID, connID string) error
 	}
 	r.mu.Unlock()
 	me := relay.EdgeOwner{TaskID: r.task, ConnID: connID}.String()
-	n, err := releaseScript.Run(ctx, r.rdb, []string{r.connKey(endpointID)}, me).Int()
+	n, err := releaseOwnerScript.Run(ctx, r.rdb, []string{r.connKey(endpointID)}, me).Int()
 	if err != nil {
 		return err
 	}
@@ -373,7 +422,7 @@ func (r *Registry) refresh() {
 	r.mu.Lock()
 	snapshot := make(map[string]claim, len(r.owned))
 	for ep, c := range r.owned {
-		snapshot[ep] = claim{conn: c.conn, mcp: append([]string(nil), c.mcp...)}
+		snapshot[ep] = claim{conn: c.conn, epoch: c.epoch, mcp: append([]string(nil), c.mcp...)}
 	}
 	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), r.ttl/3)
@@ -386,8 +435,8 @@ func (r *Registry) refresh() {
 		if cur == nil || cur.conn != c.conn {
 			continue // released (or replaced on this task) since the snapshot: do not claim it again
 		}
-		me := relay.EdgeOwner{TaskID: r.task, ConnID: c.conn}.String()
-		n, err := refreshScript.Run(ctx, r.rdb, []string{r.connKey(ep)}, me, ttlMs).Int()
+		me := relay.EdgeOwner{TaskID: r.task, ConnID: c.conn, Epoch: c.epoch}.String()
+		n, err := refreshScript.Run(ctx, r.rdb, []string{r.connKey(ep), r.epochKey(ep)}, me, ttlMs, c.epoch, EpochTTL.Milliseconds()).Int()
 		if err != nil {
 			r.logf("edgeredis: refreshing endpoint %s failed: %v", ep, err)
 			continue

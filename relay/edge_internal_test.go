@@ -9,9 +9,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +27,8 @@ const (
 	edgeTestRelayTok = "edge-relay-token"
 )
 
-// fakeEdgeBackend accepts every announced resource, as control does for a first announcement.
+// fakeEdgeBackend accepts every announced resource, as control does for a first announcement. Each announce takes
+// a new epoch (1, 2, …) and generation 1, as control's announce does for a device without a store.
 type fakeEdgeBackend struct {
 	mu           sync.Mutex
 	keys         map[string]EdgeIdentity
@@ -37,14 +40,36 @@ type fakeEdgeBackend struct {
 	announced    []EdgeAnnouncement
 	connectivity []EdgeConnectivity
 	events       []EdgeEvent
+	eventCalls   [][]EdgeEvent
+	eventEpochs  []int64
 	states       []EdgeState
 	eventErr     error
+	// eventStatus answers one record (nil: stored, and duplicate for an id stored before).
+	eventStatus func(EdgeEvent) EdgeEventReceipt
+	stored      map[string]bool
+	stateErr    error
+
+	epoch       int64
+	generation  int64
+	recheck     []EdgeRecheck // the next announce's first batch
+	recheckMore bool
+	journalAck  []int64
+	unavailable map[string]map[string]string
+
+	reports      []EdgeCommandReport
+	reportEpochs []int64
+	reportAnswer func(EdgeCommandReport) (EdgeReportAnswer, error)
+	frames       []EdgeRecheckFrame
+	nextBatches  [][]EdgeRecheck // RecheckNext answers, in order
+	recheckErr   error
+	health       []json.RawMessage
+	healthErr    error
 }
 
 func newFakeEdgeBackend() *fakeEdgeBackend {
 	return &fakeEdgeBackend{keys: map[string]EdgeIdentity{
 		edgeTestKey: {EndpointID: "ep_1", TenantID: "t1", ProjectID: "p1", Status: "active", CacheTTLSeconds: 60},
-	}}
+	}, stored: map[string]bool{}}
 }
 
 func (f *fakeEdgeBackend) Verify(ctx context.Context, key string) (EdgeIdentity, error) {
@@ -81,7 +106,14 @@ func (f *fakeEdgeBackend) Announce(ctx context.Context, ep EdgeEndpoint, a EdgeA
 	if err := json.Unmarshal(a.Capabilities, &doc); err != nil {
 		return EdgeWelcome{}, &EdgeRefusal{Code: "invalid_capabilities", Message: err.Error()}
 	}
-	w := EdgeWelcome{Pending: f.pending, Queued: f.queued}
+	f.epoch++
+	gen := f.generation
+	if gen == 0 {
+		gen = 1
+	}
+	w := EdgeWelcome{Pending: f.pending, Queued: f.queued, Epoch: f.epoch, Generation: gen, Recheck: f.recheck, RecheckMore: f.recheckMore,
+		JournalAck: f.journalAck, Unavailable: f.unavailable}
+	f.recheck, f.recheckMore = nil, false
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Name: r.Name, Capabilities: r.EdgeCapabilities})
 	}
@@ -95,27 +127,98 @@ func (f *fakeEdgeBackend) Connectivity(ctx context.Context, ep EdgeEndpoint, c E
 	return nil
 }
 
-func (f *fakeEdgeBackend) Event(ctx context.Context, ep EdgeEndpoint, ev EdgeEvent) error {
+func (f *fakeEdgeBackend) Events(ctx context.Context, ep EdgeEndpoint, epoch int64, evs []EdgeEvent) ([]EdgeEventReceipt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.eventCalls = append(f.eventCalls, append([]EdgeEvent(nil), evs...))
+	f.eventEpochs = append(f.eventEpochs, epoch)
 	if f.eventErr != nil {
-		return f.eventErr
+		return nil, f.eventErr
 	}
-	f.events = append(f.events, ev)
-	return nil
+	out := make([]EdgeEventReceipt, 0, len(evs))
+	for _, ev := range evs {
+		if f.eventStatus != nil {
+			r := f.eventStatus(ev)
+			if r.ID == "" {
+				continue // no receipt for this one
+			}
+			out = append(out, r)
+			if r.Status == EdgeEventStored {
+				f.events = append(f.events, ev)
+			}
+			continue
+		}
+		if f.stored[ev.ID] {
+			out = append(out, EdgeEventReceipt{ID: ev.ID, Status: EdgeEventDuplicate})
+			continue
+		}
+		f.stored[ev.ID] = true
+		f.events = append(f.events, ev)
+		out = append(out, EdgeEventReceipt{ID: ev.ID, Status: EdgeEventStored})
+	}
+	return out, nil
 }
 
 func (f *fakeEdgeBackend) State(ctx context.Context, ep EdgeEndpoint, st EdgeState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.stateErr != nil {
+		return f.stateErr
+	}
 	f.states = append(f.states, st)
 	return nil
+}
+
+func (f *fakeEdgeBackend) CommandReport(ctx context.Context, ep EdgeEndpoint, epoch int64, r EdgeCommandReport) (EdgeReportAnswer, error) {
+	f.mu.Lock()
+	f.reports = append(f.reports, r)
+	f.reportEpochs = append(f.reportEpochs, epoch)
+	answer := f.reportAnswer
+	f.mu.Unlock()
+	if answer != nil {
+		return answer(r)
+	}
+	return EdgeReportAnswer{Changed: true}, nil
+}
+
+func (f *fakeEdgeBackend) RecheckNext(ctx context.Context, ep EdgeEndpoint, epoch int64, fr EdgeRecheckFrame) ([]EdgeRecheck, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.frames = append(f.frames, fr)
+	if f.recheckErr != nil {
+		return nil, false, f.recheckErr
+	}
+	if len(f.nextBatches) == 0 {
+		return nil, false, nil
+	}
+	next := f.nextBatches[0]
+	f.nextBatches = f.nextBatches[1:]
+	return next, len(f.nextBatches) > 0, nil
+}
+
+func (f *fakeEdgeBackend) Health(ctx context.Context, ep EdgeEndpoint, epoch int64, storage json.RawMessage) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.health = append(f.health, storage)
+	return f.healthErr
 }
 
 func (f *fakeEdgeBackend) snapshot() (conn []EdgeConnectivity, events []EdgeEvent, states []EdgeState, verifies int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]EdgeConnectivity(nil), f.connectivity...), append([]EdgeEvent(nil), f.events...), append([]EdgeState(nil), f.states...), f.verifyCalls
+}
+
+func (f *fakeEdgeBackend) reportsSnapshot() []EdgeCommandReport {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]EdgeCommandReport(nil), f.reports...)
+}
+
+func (f *fakeEdgeBackend) framesSnapshot() []EdgeRecheckFrame {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]EdgeRecheckFrame(nil), f.frames...)
 }
 
 func newEdgeServer(t *testing.T, b EdgeBackend) (*Server, *httptest.Server) {
@@ -194,20 +297,24 @@ func readFrame(t *testing.T, ws *websocket.Conn) map[string]any {
 func expectError(t *testing.T, ws *websocket.Conn, code string) map[string]any {
 	t.Helper()
 	f := readFrame(t, ws)
-	if f["type"] != "error" || f["code"] != code || f["v"] != float64(1) {
+	if f["type"] != "error" || f["code"] != code || f["v"] != float64(2) {
 		t.Fatalf("want error %s, got %v", code, f)
 	}
 	return f
 }
 
-// connectReady dials, sends hello and reads welcome.
-func connectReady(t *testing.T, ts *httptest.Server) (*websocket.Conn, map[string]any) {
+// connectReady dials, sends hello (with extra fields, such as a device block) and reads welcome.
+func connectReady(t *testing.T, ts *httptest.Server, extra ...string) (*websocket.Conn, map[string]any) {
 	t.Helper()
 	ws, _, err := dialEdge(t, ts, edgeTestKey)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"test-1.0","capabilities":`+testCaps+`}`)
+	more := ""
+	for _, e := range extra {
+		more += "," + e
+	}
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"test-1.0","capabilities":`+testCaps+more+`}`)
 	w := readFrame(t, ws)
 	if w["type"] != "welcome" {
 		t.Fatalf("want welcome, got %v", w)
@@ -358,7 +465,7 @@ func TestEdgeHelloWelcomeAndConnectivity(t *testing.T) {
 	ws, w := connectReady(t, ts)
 
 	got, _ := json.Marshal(w)
-	want := `{"accepted":{"local":[],"relay1":["set_relay"],"sensor":[]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":65536},"pending":{"relay1":["reboot"]},"queued":0,"type":"welcome","v":1}`
+	want := `{"accepted":{"local":[],"relay1":["set_relay"],"sensor":[]},"endpoint_id":"ep_1","epoch":1,"generation":1,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":65536,"replay_burst":50,"replay_per_s":20},"pending":{"relay1":["reboot"]},"queued":0,"type":"welcome","v":2}`
 	if string(got) != want {
 		t.Fatalf("welcome\n got %s\nwant %s", got, want)
 	}
@@ -370,17 +477,17 @@ func TestEdgeHelloWelcomeAndConnectivity(t *testing.T) {
 	}
 	edgeWaitFor(t, "online", func() bool { c, _, _, _ := b.snapshot(); return len(c) == 1 })
 	c, _, _, _ := b.snapshot()
-	if c[0].Status != EdgeOnline || c[0].FirmwareVersion != "test-1.0" {
+	if c[0].Status != EdgeOnline || c[0].FirmwareVersion != "test-1.0" || c[0].Epoch != 1 {
 		t.Fatalf("connectivity %+v", c[0])
 	}
-	if !srv.EdgeConnected("ep_1") {
+	if !srv.EdgeConnected("ep_1") || srv.EdgeEpoch("ep_1") != 1 {
 		t.Fatal("EdgeConnected false after welcome")
 	}
 
 	_ = ws.Close()
 	edgeWaitFor(t, "offline", func() bool { c, _, _, _ := b.snapshot(); return len(c) == 2 })
 	c, _, _, _ = b.snapshot()
-	if c[1].Status != EdgeOffline || c[1].Reason != "disconnect" {
+	if c[1].Status != EdgeOffline || c[1].Reason != "disconnect" || c[1].Epoch != 1 {
 		t.Fatalf("connectivity %+v", c[1])
 	}
 	if srv.EdgeConnected("ep_1") {
@@ -396,9 +503,9 @@ func TestEdgeHelloRefusedAndBackendDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"x","capabilities":"nope"}`)
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"x","capabilities":"nope"}`)
 	expectError(t, ws, "invalid_hello")
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"x","capabilities":{"resources":[{"key":"a","bogus":1}]}}`)
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"x","capabilities":{"resources":[{"key":"a","bogus":1}]}}`)
 	b.mu.Lock()
 	b.announceErr = &EdgeRefusal{Code: "invalid_capabilities", Message: "resources[0].bogus: unknown field"}
 	b.mu.Unlock()
@@ -407,7 +514,7 @@ func TestEdgeHelloRefusedAndBackendDown(t *testing.T) {
 	b.mu.Lock()
 	b.announceErr = errors.New("control down")
 	b.mu.Unlock()
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"x","capabilities":`+testCaps+`}`)
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"x","capabilities":`+testCaps+`}`)
 	expectError(t, ws, "unavailable")
 	expectClosed(t, ws)
 	if c, _, _, _ := b.snapshot(); len(c) != 0 {
@@ -439,11 +546,11 @@ func TestEdgePingPongAndEviction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != `{"v":1,"type":"ping","id":"p1"}` {
+	if string(data) != `{"v":2,"type":"ping","id":"p1"}` {
 		t.Fatalf("ping frame %s", data)
 	}
 	// The device may ping too; it gets a pong with the same id.
-	sendJSON(t, ws, `{"v":1,"type":"ping","id":"d1"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ping","id":"d1"}`)
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, data, err := ws.ReadMessage()
@@ -451,7 +558,7 @@ func TestEdgePingPongAndEviction(t *testing.T) {
 			t.Fatal(err)
 		}
 		if strings.Contains(string(data), `"pong"`) {
-			if string(data) != `{"v":1,"type":"pong","id":"d1"}` {
+			if string(data) != `{"v":2,"type":"pong","id":"d1"}` {
 				t.Fatalf("pong frame %s", data)
 			}
 			break
@@ -472,21 +579,21 @@ func TestEdgeRefusedFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	// before welcome
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"any_event","key":"k"}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.1","resource":"relay1","event":"any_event","key":"k"}`)
 	expectError(t, ws, "not_ready")
-	sendJSON(t, ws, `{"v":1,"type":"state","resource":"relay1","state":{"relay":true}}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"relay1","state":{"relay":true},"sseq":1}`)
 	expectError(t, ws, "not_ready")
 
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"t","capabilities":`+testCaps+`}`)
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"t","capabilities":`+testCaps+`}`)
 	if f := readFrame(t, ws); f["type"] != "welcome" {
 		t.Fatalf("want welcome, got %v", f)
 	}
 
-	sendJSON(t, ws, `{"v":1,"type":"reboot_now","id":"x1"}`)
+	sendJSON(t, ws, `{"v":2,"type":"reboot_now","id":"x1"}`)
 	if f := expectError(t, ws, "unknown_type"); f["id"] != "x1" {
 		t.Fatalf("error should carry the frame's id: %v", f)
 	}
-	sendJSON(t, ws, `{"v":2,"type":"event"}`)
+	sendJSON(t, ws, `{"v":1,"type":"event"}`)
 	expectError(t, ws, "unsupported_version")
 	sendJSON(t, ws, `{"type":"event"}`)
 	expectError(t, ws, "unsupported_version")
@@ -494,67 +601,247 @@ func TestEdgeRefusedFrames(t *testing.T) {
 	expectError(t, ws, "invalid_json")
 	sendJSON(t, ws, `[1,2,3]`)
 	expectError(t, ws, "invalid_json")
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"any_event","key":"deep","payload":`+strings.Repeat(`{"a":`, 40)+`1`+strings.Repeat(`}`, 40)+`}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.1","resource":"relay1","event":"any_event","key":"deep","payload":`+strings.Repeat(`{"a":`, 40)+`1`+strings.Repeat(`}`, 40)+`}`)
 	expectError(t, ws, "json_too_deep")
 	// exactly 32 levels is fine (the frame object is level 1)
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"any_event","key":"ok32","payload":`+strings.Repeat(`{"a":`, 30)+`1`+strings.Repeat(`}`, 30)+`}`)
-	big := `{"v":1,"type":"event","resource":"relay1","event":"any_event","key":"big","payload":{"x":"` + strings.Repeat("a", EdgeMaxFrameBytes) + `"}}`
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.2","resource":"relay1","event":"any_event","key":"ok32","payload":`+strings.Repeat(`{"a":`, 30)+`1`+strings.Repeat(`}`, 30)+`}`)
+	if f := readFrame(t, ws); f["type"] != "event_ack" || frameJSON(t, map[string]any{"ids": f["ids"]}) != `{"ids":["1.1.2"]}` {
+		t.Fatalf("want the 32-level event acked, got %v", f)
+	}
+	big := `{"v":2,"type":"event","id":"1.1.3","resource":"relay1","event":"any_event","key":"big","payload":{"x":"` + strings.Repeat("a", EdgeMaxFrameBytes) + `"}}`
 	sendJSON(t, ws, big)
 	expectError(t, ws, "frame_too_large")
 	if err := ws.WriteMessage(websocket.BinaryMessage, []byte{1, 2, 3}); err != nil {
 		t.Fatal(err)
 	}
 	expectError(t, ws, "unsupported_frame")
-	sendJSON(t, ws, `{"v":1,"type":"ack","status":"done"}`)
-	expectError(t, ws, "invalid_ack")
-	sendJSON(t, ws, `{"v":1,"type":"ack","id":"c","status":"maybe"}`)
-	expectError(t, ws, "invalid_ack")
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":7,"capabilities":{}}`)
+	for _, bad := range []string{
+		`{"v":2,"type":"ack","status":"done"}`,
+		`{"v":2,"type":"ack","id":"c","status":"maybe"}`,
+		`{"v":2,"type":"ack","id":"c","status":"done","replayed":"yes"}`,
+		`{"v":2,"type":"ack","id":"c","status":"done","recorded":1}`,
+	} {
+		sendJSON(t, ws, bad)
+		expectError(t, ws, "invalid_ack")
+	}
+	for _, bad := range []string{
+		`{"v":2,"type":"stage","stage":"received"}`,
+		`{"v":2,"type":"stage","id":"c","stage":"done"}`,
+	} {
+		sendJSON(t, ws, bad)
+		expectError(t, ws, "invalid_stage")
+	}
+	for _, bad := range []string{
+		`{"v":2,"type":"outcome","status":"done"}`,
+		`{"v":2,"type":"outcome","id":"c","status":"maybe"}`,
+		`{"v":2,"type":"outcome","id":"c","status":"done","seq":-1}`,
+		`{"v":2,"type":"outcome","id":"c","status":"executing","interrupted":"no"}`,
+	} {
+		sendJSON(t, ws, bad)
+		expectError(t, ws, "invalid_outcome")
+	}
+	for _, bad := range []string{
+		`{"v":2,"type":"event","resource":"relay1","event":"any_event"}`,
+		`{"v":2,"type":"event","id":"1.1","resource":"relay1","event":"any_event"}`,
+		`{"v":2,"type":"event","id":"1.1.0","resource":"relay1","event":"any_event"}`,
+		`{"v":2,"type":"event","id":"a.1.1","resource":"relay1","event":"any_event"}`,
+		`{"v":2,"type":"event","id":"1.01.1","resource":"relay1","event":"any_event"}`,
+		`{"v":2,"type":"event","id":"4294967296.1.1","resource":"relay1","event":"any_event"}`,
+	} {
+		sendJSON(t, ws, bad)
+		expectError(t, ws, "invalid_event_id")
+	}
+	for _, bad := range []string{`{"v":2,"type":"health"}`, `{"v":2,"type":"health","storage":[1]}`, `{"v":2,"type":"health","storage":{"degraded":"x"}}`} {
+		sendJSON(t, ws, bad)
+		expectError(t, ws, "invalid_health")
+	}
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"relay1","state":{"relay":true}}`)
+	expectError(t, ws, "invalid_state") // plain state needs sseq
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":7,"capabilities":{}}`)
 	expectError(t, ws, "invalid_hello")
 	// the socket survived all of that
-	sendJSON(t, ws, `{"v":1,"type":"ping","id":"alive"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ping","id":"alive"}`)
 	if f := readFrame(t, ws); f["type"] != "pong" {
 		t.Fatalf("socket should still work: %v", f)
 	}
-	edgeWaitFor(t, "the 32-level event", func() bool { _, e, _, _ := b.snapshot(); return len(e) == 1 && e[0].Key == "ok32" })
+	if _, e, _, _ := b.snapshot(); len(e) != 1 || e[0].Key != "ok32" {
+		t.Fatalf("events %+v", e)
+	}
+}
+
+// TestEdgeV1HelloRefused: protocol v2 only; a v1 client is told once and dropped (section 13).
+func TestEdgeV1HelloRefused(t *testing.T) {
+	b := newFakeEdgeBackend()
+	_, ts := newEdgeServer(t, b)
+	ws, _, err := dialEdge(t, ts, edgeTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"old","capabilities":`+testCaps+`}`)
+	if f := expectError(t, ws, "unsupported_version"); f["message"] != "v must be 2" {
+		t.Fatalf("error %v", f)
+	}
+	expectClosed(t, ws)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.announced) != 0 {
+		t.Fatal("a v1 hello must not be announced")
+	}
+}
+
+// expectEventAck reads the next frame and checks it is an event_ack with ids and refused (as "id:code").
+func expectEventAck(t *testing.T, ws *websocket.Conn, ids []string, refused []string) {
+	t.Helper()
+	f := readFrame(t, ws)
+	if f["type"] != "event_ack" {
+		t.Fatalf("want event_ack, got %v", f)
+	}
+	gotIDs := []string{}
+	for _, v := range f["ids"].([]any) {
+		gotIDs = append(gotIDs, v.(string))
+	}
+	gotRef := []string{}
+	if r, ok := f["refused"].([]any); ok {
+		for _, v := range r {
+			m := v.(map[string]any)
+			gotRef = append(gotRef, m["id"].(string)+":"+m["code"].(string))
+		}
+	}
+	if strings.Join(gotIDs, ",") != strings.Join(ids, ",") || strings.Join(gotRef, ",") != strings.Join(refused, ",") {
+		t.Fatalf("event_ack ids %v refused %v; want %v %v", gotIDs, gotRef, ids, refused)
+	}
 }
 
 func TestEdgeEvents(t *testing.T) {
 	b := newFakeEdgeBackend()
 	_, ts := newEdgeServer(t, b)
 	ws, _ := connectReady(t, ts)
+	before := time.Now()
 
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":"press-42","payload":{"count":3}}`)
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"sensor","event":"tick"}`)
-	edgeWaitFor(t, "two events", func() bool { _, e, _, _ := b.snapshot(); return len(e) == 2 })
-	_, ev, _, _ := b.snapshot()
-	if ev[0].EventKey != "ep_1:press-42" || ev[0].Key != "press-42" || ev[0].ResourceID != "res_relay1" || ev[0].Event != "button_pressed" || string(ev[0].Payload) != `{"count":3}` {
-		t.Fatalf("event %+v", ev[0])
-	}
-	if !strings.HasPrefix(ev[1].EventKey, "ep_1:relay-") || ev[1].Key != "" || string(ev[1].Payload) != `{}` {
-		t.Fatalf("keyless event %+v", ev[1])
-	}
-
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"other","event":"tick","key":"a"}`)
-	expectError(t, ws, "unknown_resource")
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"exploded","key":"b"}`)
-	expectError(t, ws, "unknown_event")
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":"c","payload":{"count":"three"}}`)
-	expectError(t, ws, "invalid_payload")
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":5}`)
-	expectError(t, ws, "invalid_event")
-
-	// The backend refuses or fails: the device hears about it.
+	// Two good records and four the relay refuses go out in one batch: one Events call, one event_ack.
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.1","resource":"relay1","event":"button_pressed","key":"press-42","payload":{"count":3},"age_ms":2000}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.2","resource":"sensor","event":"tick","replay":true,"ts":`+strconv.FormatInt(before.Add(-time.Hour).UnixMilli(), 10)+`}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.3","resource":"other","event":"tick","key":"a"}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.4","resource":"relay1","event":"exploded","key":"b"}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.5","resource":"relay1","event":"button_pressed","key":"c","payload":{"count":"three"}}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.6","resource":"relay1","event":"button_pressed","key":5}`)
+	expectEventAck(t, ws, []string{"1.7.1", "1.7.2"}, []string{"1.7.3:unknown_resource", "1.7.4:unknown_event", "1.7.5:invalid_payload", "1.7.6:invalid_event"})
 	b.mu.Lock()
-	b.eventErr = &EdgeRefusal{Code: "duplicate", Message: "seen"}
+	calls, epochs := len(b.eventCalls), b.eventEpochs
 	b.mu.Unlock()
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"sensor","event":"tick","key":"d"}`)
-	expectError(t, ws, "duplicate")
+	if calls != 1 || epochs[0] != 1 {
+		t.Fatalf("want one Events call with epoch 1, got %d %v", calls, epochs)
+	}
+	_, ev, _, _ := b.snapshot()
+	e0, e1 := ev[0], ev[1]
+	if e0.ID != "1.7.1" || e0.Generation != 1 || e0.Boot != 7 || e0.HSeq != 1 || e0.Kind != EdgeKindEvent || e0.EventKey != "ep_1:press-42" || e0.Key != "press-42" ||
+		e0.ResourceID != "res_relay1" || e0.Event != "button_pressed" || string(e0.Payload) != `{"count":3}` || e0.Replayed ||
+		e0.OccurredAtSource != EdgeOccurredDeviceUptime || e0.ReceivedAt.Sub(e0.OccurredAt) != 2*time.Second {
+		t.Fatalf("event %+v", e0)
+	}
+	if e1.EventKey != "ep_1:1.7.2" || e1.Key != "" || string(e1.Payload) != `{}` || !e1.Replayed || e1.OccurredAtSource != EdgeOccurredDeviceClock ||
+		e1.OccurredAt.UnixMilli() != before.Add(-time.Hour).UnixMilli() {
+		t.Fatalf("keyless replayed event %+v", e1)
+	}
+
+	// A clock far off and an age over 7 days fall back to the receive time.
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.7","resource":"sensor","event":"tick","ts":1000,"age_ms":`+strconv.FormatInt((8*24*time.Hour).Milliseconds(), 10)+`}`)
+	expectEventAck(t, ws, []string{"1.7.7"}, nil)
+	_, ev, _, _ = b.snapshot()
+	if e := ev[2]; e.OccurredAtSource != EdgeOccurredReceived || !e.OccurredAt.Equal(e.ReceivedAt) {
+		t.Fatalf("fallback time %+v", e)
+	}
+
+	// The same id again: control answers duplicate, and the relay acks it like a stored one.
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.7.1","resource":"relay1","event":"button_pressed","key":"press-42","payload":{"count":3}}`)
+	expectEventAck(t, ws, []string{"1.7.1"}, nil)
+
+	// Control refuses one record (final) and gives no receipt for another (not acked: the device sends it again).
+	b.mu.Lock()
+	b.eventStatus = func(ev EdgeEvent) EdgeEventReceipt {
+		switch ev.ID {
+		case "2.1.1":
+			return EdgeEventReceipt{ID: ev.ID, Status: EdgeEventRefused, Code: "stale_generation"}
+		case "2.1.2":
+			return EdgeEventReceipt{}
+		}
+		return EdgeEventReceipt{ID: ev.ID, Status: EdgeEventStored}
+	}
+	b.mu.Unlock()
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"2.1.1","resource":"sensor","event":"tick"}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"2.1.2","resource":"sensor","event":"tick"}`)
+	if f := expectError(t, ws, "unavailable"); f["id"] != "2.1.2" || f["retry_after_ms"] != float64(30000) {
+		t.Fatalf("no receipt: %v", f)
+	}
+	expectEventAck(t, ws, []string{}, []string{"2.1.1:stale_generation"})
+}
+
+// TestEdgeEventsNeverDroppedOnBackendFailure is the reliability rule of section 5.3: when the backend cannot store
+// a batch, nothing is acked and every record gets unavailable with retry_after_ms, so the device keeps them and sends
+// them again; the resend is then stored and acked.
+func TestEdgeEventsNeverDroppedOnBackendFailure(t *testing.T) {
+	b := newFakeEdgeBackend()
+	_, ts := newEdgeServer(t, b)
+	ws, _ := connectReady(t, ts)
 	b.mu.Lock()
 	b.eventErr = errors.New("control down")
 	b.mu.Unlock()
-	sendJSON(t, ws, `{"v":1,"type":"event","resource":"sensor","event":"tick","key":"e"}`)
-	expectError(t, ws, "unavailable")
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.1","resource":"sensor","event":"tick"}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.2","resource":"sensor","event":"tick"}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.3","resource":"nope","event":"tick"}`) // the relay's own refusal is still final
+	for _, id := range []string{"1.1.1", "1.1.2"} {
+		f := expectError(t, ws, "unavailable")
+		if f["id"] != id || f["retry_after_ms"] != float64(30000) {
+			t.Fatalf("unavailable %v", f)
+		}
+	}
+	expectEventAck(t, ws, []string{}, []string{"1.1.3:unknown_resource"})
+	// Control says the session is stale: nothing acked, and the relay closes the connection (replaced).
+	b.mu.Lock()
+	b.eventErr = nil
+	b.mu.Unlock()
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.1","resource":"sensor","event":"tick","replay":true}`)
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.2","resource":"sensor","event":"tick","replay":true}`)
+	expectEventAck(t, ws, []string{"1.1.1", "1.1.2"}, nil)
+	b.mu.Lock()
+	b.eventErr = ErrEdgeStaleSession
+	b.mu.Unlock()
+	sendJSON(t, ws, `{"v":2,"type":"event","id":"1.1.4","resource":"sensor","event":"tick"}`)
+	for {
+		f := readFrame(t, ws)
+		if f["type"] == "event_ack" {
+			t.Fatalf("a stale session's records must not be acked: %v", f)
+		}
+		if f["type"] == "close" {
+			if f["reason"] != EdgeCloseReplaced {
+				t.Fatalf("close %v", f)
+			}
+			break
+		}
+	}
+	expectClosed(t, ws)
+}
+
+func TestEdgeEventBatching(t *testing.T) {
+	b := newFakeEdgeBackend()
+	srv, ts := newEdgeServer(t, b)
+	srv.edgeBatchWait = time.Hour // only the 32-record size sends a batch
+	ws, _ := connectReady(t, ts)
+	var ids []string
+	for i := 1; i <= 40; i++ {
+		id := fmt.Sprintf("1.1.%d", i)
+		ids = append(ids, id)
+		sendJSON(t, ws, map[string]any{"v": 2, "type": "event", "id": id, "resource": "sensor", "event": "tick", "replay": true})
+	}
+	expectEventAck(t, ws, ids[:32], nil)
+	b.mu.Lock()
+	if len(b.eventCalls) != 1 || len(b.eventCalls[0]) != 32 {
+		t.Fatalf("calls %d", len(b.eventCalls))
+	}
+	b.mu.Unlock()
+	// The other 8 wait for the batch timer; the end of the session flushes them to the backend.
+	_ = ws.Close()
+	edgeWaitFor(t, "the rest flushed at the end", func() bool { _, e, _, _ := b.snapshot(); return len(e) == 40 })
 }
 
 func TestEdgeEventRateLimit(t *testing.T) {
@@ -562,44 +849,115 @@ func TestEdgeEventRateLimit(t *testing.T) {
 	_, ts := newEdgeServer(t, b)
 	ws, _ := connectReady(t, ts)
 
-	// 60 events at once: the burst of 50 passes, the rest are refused.
+	// 60 live records at once: the burst of 50 passes, the rest are refused (transient: the device keeps them).
 	for i := 0; i < 60; i++ {
-		sendJSON(t, ws, map[string]any{"v": 1, "type": "event", "resource": "sensor", "event": "tick", "key": "k" + string(rune('A'+i))})
+		sendJSON(t, ws, map[string]any{"v": 2, "type": "event", "id": fmt.Sprintf("1.1.%d", i+1), "resource": "sensor", "event": "tick"})
 	}
-	refused := 0
-	for refused < 9 {
+	refused, acked := 0, 0
+	for refused < 9 || acked < 50 {
 		f := readFrame(t, ws)
-		if f["type"] == "error" && f["code"] == "rate_limited" {
+		switch {
+		case f["type"] == "error" && f["code"] == "rate_limited":
+			if f["retry_after_ms"].(float64) < 1000 {
+				t.Fatalf("retry_after_ms %v", f)
+			}
 			refused++
+		case f["type"] == "event_ack":
+			acked += len(f["ids"].([]any))
 		}
 	}
-	edgeWaitFor(t, "accepted events", func() bool { _, e, _, _ := b.snapshot(); return len(e) >= 50 })
-	_, e, _, _ := b.snapshot()
-	if len(e) > 51 {
+	if _, e, _, _ := b.snapshot(); len(e) > 51 {
 		t.Fatalf("%d events accepted from a burst of 60; the burst is 50", len(e))
+	}
+	// Replayed records have their own bucket: 50 more pass at once.
+	for i := 0; i < 50; i++ {
+		sendJSON(t, ws, map[string]any{"v": 2, "type": "event", "id": fmt.Sprintf("1.2.%d", i+1), "resource": "sensor", "event": "tick", "replay": true})
+	}
+	for acked = 0; acked < 50; {
+		f := readFrame(t, ws)
+		if f["type"] == "error" {
+			t.Fatalf("replay bucket refused: %v", f)
+		}
+		if f["type"] == "event_ack" {
+			acked += len(f["ids"].([]any))
+		}
+	}
+}
+
+func TestEdgeServerReplayBucketSlowDown(t *testing.T) {
+	b := newFakeEdgeBackend()
+	srv, ts := newEdgeServer(t, b)
+	srv.Config.EdgeReplayPerSecond = 3
+	ws, _ := connectReady(t, ts)
+	for i := 0; i < 4; i++ {
+		sendJSON(t, ws, map[string]any{"v": 2, "type": "event", "id": fmt.Sprintf("1.1.%d", i+1), "resource": "sensor", "event": "tick", "replay": true})
+	}
+	f := expectError(t, ws, "slow_down")
+	if f["id"] != "1.1.4" || f["retry_after_ms"].(float64) < 1000 || f["retry_after_ms"].(float64) > 10000 {
+		t.Fatalf("slow_down %v", f)
+	}
+	expectEventAck(t, ws, []string{"1.1.1", "1.1.2", "1.1.3"}, nil)
+}
+
+func TestEdgeDropReportsAndHistoryStates(t *testing.T) {
+	b := newFakeEdgeBackend()
+	_, ts := newEdgeServer(t, b)
+	ws, _ := connectReady(t, ts)
+	sendJSON(t, ws, `{"v":2,"type":"events_dropped","id":"1.3.9","resource":"sensor","event":"tick","ranges":[[2,4],[7,7]],"count":4,"reason":"overflow","replay":true}`)
+	sendJSON(t, ws, `{"v":2,"type":"events_dropped","id":"1.3.10","resource":"sensor","event":"tick","ranges":[[5,2]],"count":4,"reason":"overflow"}`)
+	sendJSON(t, ws, `{"v":2,"type":"events_dropped","id":"1.3.11","resource":"sensor","event":"tick","ranges":[[1,1]],"count":1,"reason":"bored"}`)
+	sendJSON(t, ws, `{"v":2,"type":"events_dropped","id":"1.3.12","resource":"sensor","event":"nope","ranges":[[1,1]],"count":1,"reason":"sleep"}`)
+	// History states: an outbox record, acked like an event; refused by the state schema in the ack.
+	sendJSON(t, ws, `{"v":2,"type":"state","history":true,"id":"1.3.13","resource":"relay1","state":{"relay":true},"age_ms":500}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","history":true,"id":"1.3.14","resource":"relay1","state":{"relay":"x"},"replay":true}`)
+	expectEventAck(t, ws, []string{"1.3.9", "1.3.13"}, []string{"1.3.10:invalid_event", "1.3.11:invalid_event", "1.3.12:unknown_event", "1.3.14:invalid_state"})
+	_, ev, st, _ := b.snapshot()
+	if len(st) != 0 || len(ev) != 2 {
+		t.Fatalf("history states go to Events, not State: %d %d", len(ev), len(st))
+	}
+	d := ev[0]
+	if d.Kind != EdgeKindDropped || d.Dropped == nil || d.Dropped.Count != 4 || d.Dropped.Reason != "overflow" || len(d.Dropped.Ranges) != 2 || d.Dropped.Ranges[1] != [2]int64{7, 7} || !d.Replayed {
+		t.Fatalf("drop report %+v %+v", d, d.Dropped)
+	}
+	h := ev[1]
+	if h.Kind != EdgeKindState || h.Event != "" || string(h.Payload) != `{"relay":true}` || h.ResourceID != "res_relay1" || h.HSeq != 13 || h.OccurredAtSource != EdgeOccurredDeviceUptime {
+		t.Fatalf("history state %+v", h)
+	}
+	// A live history state takes the per-resource state limit.
+	sendJSON(t, ws, `{"v":2,"type":"state","history":true,"id":"1.3.15","resource":"relay1","state":{"relay":false}}`)
+	if f := expectError(t, ws, "rate_limited"); f["id"] != "1.3.15" {
+		t.Fatalf("%v", f)
 	}
 }
 
 func TestEdgeState(t *testing.T) {
 	b := newFakeEdgeBackend()
 	_, ts := newEdgeServer(t, b)
-	ws, _ := connectReady(t, ts)
+	ws, _ := connectReady(t, ts, `"device":{"boot":7,"generation":1}`)
 
-	sendJSON(t, ws, `{"v":1,"type":"state","resource":"relay1","state":{"relay":true}}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"relay1","state":{"relay":true},"sseq":3,"age_ms":10}`)
 	edgeWaitFor(t, "state", func() bool { _, _, s, _ := b.snapshot(); return len(s) == 1 })
 	_, _, st, _ := b.snapshot()
-	if st[0].ResourceID != "res_relay1" || string(st[0].State) != `{"relay":true}` {
+	if st[0].ResourceID != "res_relay1" || string(st[0].State) != `{"relay":true}` || st[0].SSeq != 3 || st[0].Boot != 7 || st[0].Generation != 1 || st[0].Epoch != 1 ||
+		st[0].OccurredAtSource != EdgeOccurredDeviceUptime {
 		t.Fatalf("state %+v", st[0])
 	}
-	sendJSON(t, ws, `{"v":1,"type":"state","resource":"relay1","state":{"relay":false}}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"relay1","state":{"relay":false},"sseq":4}`)
 	expectError(t, ws, "rate_limited")
-	sendJSON(t, ws, `{"v":1,"type":"state","resource":"sensor","state":{"x":1}}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"sensor","state":{"x":1},"sseq":5}`)
 	expectError(t, ws, "invalid_state") // sensor declares no state_schema
-	sendJSON(t, ws, `{"v":1,"type":"state","resource":"ghost","state":{}}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"ghost","state":{},"sseq":6}`)
 	expectError(t, ws, "unknown_resource")
 	time.Sleep(EdgeStateInterval)
-	sendJSON(t, ws, `{"v":1,"type":"state","resource":"relay1","state":{"relay":"yes"}}`)
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"relay1","state":{"relay":"yes"},"sseq":7}`)
 	expectError(t, ws, "invalid_state")
+	// The backend cannot take it now: unavailable (plain state is not an outbox record; the device reports again).
+	time.Sleep(EdgeStateInterval)
+	b.mu.Lock()
+	b.stateErr = errors.New("control down")
+	b.mu.Unlock()
+	sendJSON(t, ws, `{"v":2,"type":"state","resource":"relay1","state":{"relay":false},"sseq":8}`)
+	expectError(t, ws, "unavailable")
 }
 
 // deviceLoop answers commands the way the test says, on its own goroutine.
@@ -636,7 +994,7 @@ func TestEdgeCommands(t *testing.T) {
 	b := newFakeEdgeBackend()
 	srv, ts := newEdgeServer(t, b)
 
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != EdgeCommandNotConnected {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != EdgeCommandNotConnected {
 		t.Fatalf("no connection: %+v", r)
 	}
 	// connected but no welcome yet: not_connected too
@@ -644,7 +1002,7 @@ func TestEdgeCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != EdgeCommandNotConnected {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != EdgeCommandNotConnected {
 		t.Fatalf("before welcome: %+v", r)
 	}
 	_ = pre.Close()
@@ -655,19 +1013,20 @@ func TestEdgeCommands(t *testing.T) {
 		args, _ := cmd["args"].(map[string]any)
 		switch {
 		case args["mode"] == "fail":
-			return map[string]any{"v": 1, "type": "ack", "id": cmd["id"], "status": "failed", "error": "relay stuck"}
+			return map[string]any{"v": 2, "type": "ack", "id": cmd["id"], "status": "failed", "error": "relay stuck"}
 		case args["mode"] == "silent":
 			return nil
 		case args["mode"] == "errorframe":
-			return map[string]any{"v": 1, "type": "error", "id": cmd["id"], "code": "unknown_command", "message": "no such command"}
+			return map[string]any{"v": 2, "type": "error", "id": cmd["id"], "code": "unknown_command", "message": "no such command"}
 		case args["mode"] == "drop":
 			_ = ws.Close()
 			return nil
 		}
-		return map[string]any{"v": 1, "type": "ack", "id": cmd["id"], "status": "done", "result": map[string]any{"relay": args["on"]}}
+		return map[string]any{"v": 2, "type": "ack", "id": cmd["id"], "status": "done", "result": map[string]any{"relay": args["on"]}}
 	}, frames)
 
-	r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{ID: "cmd_1", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), ID: "cmd_1", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`),
+		Seq: 41, Journal: true, Order: EdgeOrderLatest, TTL: 4 * time.Second})
 	if r.Status != EdgeCommandDone || string(r.Result) != `{"relay":true}` || r.ID != "cmd_1" {
 		t.Fatalf("done: %+v", r)
 	}
@@ -679,11 +1038,11 @@ func TestEdgeCommands(t *testing.T) {
 		}
 	}
 	got, _ := json.Marshal(cmdFrame)
-	if string(got) != `{"args":{"on":true},"command":"set_relay","id":"cmd_1","resource":"relay1","ttl_ms":10000,"type":"command","v":1}` {
+	if string(got) != `{"args":{"on":true},"command":"set_relay","epoch":1,"id":"cmd_1","journal":true,"order":"latest","resource":"relay1","seq":41,"ttl_ms":4000,"type":"command","v":2}` {
 		t.Fatalf("command frame %s", got)
 	}
 
-	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"fail"}`), Timeout: 2 * time.Minute})
+	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"fail"}`), Timeout: 2 * time.Minute})
 	if r.Status != EdgeCommandFailed || r.Error != "relay stuck" || !strings.HasPrefix(r.ID, "cmd_") {
 		t.Fatalf("failed: %+v", r)
 	}
@@ -696,36 +1055,36 @@ func TestEdgeCommands(t *testing.T) {
 		}
 	}
 
-	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"errorframe"}`)})
+	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"errorframe"}`)})
 	if r.Status != EdgeCommandFailed || r.Code != "unknown_command" {
 		t.Fatalf("error frame: %+v", r)
 	}
 
 	start := time.Now()
-	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"silent"}`), Timeout: 200 * time.Millisecond})
-	if r.Status != EdgeCommandUnknown || time.Since(start) > 2*time.Second {
+	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"silent"}`), Timeout: 200 * time.Millisecond})
+	if r.Status != EdgeCommandUnknown || r.UnknownReason != EdgeUnknownNoAck || time.Since(start) > 2*time.Second {
 		t.Fatalf("silent: %+v after %s", r, time.Since(start))
 	}
 
 	// checks before sending: nothing goes out
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "self_destruct"}); r.Status != EdgeCommandFailed || r.Code != "unknown_command" {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "self_destruct"}); r.Status != EdgeCommandFailed || r.Code != "unknown_command" {
 		t.Fatalf("unaccepted command: %+v", r)
 	}
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{ResourceID: "res_other", Command: "set_relay"}); r.Status != EdgeCommandFailed || r.Code != "unknown_resource" {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), ResourceID: "res_other", Command: "set_relay"}); r.Status != EdgeCommandFailed || r.Code != "unknown_resource" {
 		t.Fatalf("unknown resource: %+v", r)
 	}
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"x":"` + strings.Repeat("a", EdgeMaxFrameBytes) + `"}`)}); r.Code != "frame_too_large" {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"x":"` + strings.Repeat("a", EdgeMaxFrameBytes) + `"}`)}); r.Code != "frame_too_large" {
 		t.Fatalf("oversized command: %+v", r)
 	}
 
 	// the socket drops after the command went out: unknown, at once
 	start = time.Now()
-	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"drop"}`), Timeout: 30 * time.Second})
-	if r.Status != EdgeCommandUnknown || time.Since(start) > 3*time.Second {
+	r = srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"mode":"drop"}`), Timeout: 30 * time.Second})
+	if r.Status != EdgeCommandUnknown || r.UnknownReason != EdgeUnknownConnectionLost || time.Since(start) > 3*time.Second {
 		t.Fatalf("dropped: %+v after %s", r, time.Since(start))
 	}
 	edgeWaitFor(t, "disconnect", func() bool { return !srv.EdgeConnected("ep_1") })
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay"}); r.Status != EdgeCommandNotConnected {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay"}); r.Status != EdgeCommandNotConnected {
 		t.Fatalf("after drop: %+v", r)
 	}
 }
@@ -738,15 +1097,15 @@ func TestEdgeReplace(t *testing.T) {
 
 	second, _ := connectReady(t, ts)
 	f := readFrame(t, first)
-	if got, _ := json.Marshal(f); string(got) != `{"reason":"replaced","type":"close","v":1}` {
+	if got, _ := json.Marshal(f); string(got) != `{"reason":"replaced","type":"close","v":2}` {
 		t.Fatalf("first session got %s", got)
 	}
 	expectClosed(t, first)
 
 	deviceLoop(second, func(cmd map[string]any) any {
-		return map[string]any{"v": 1, "type": "ack", "id": cmd["id"], "status": "done"}
+		return map[string]any{"v": 2, "type": "ack", "id": cmd["id"], "status": "done"}
 	}, nil)
-	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`)}); r.Status != EdgeCommandDone {
+	if r := srv.SendEdgeCommand(context.Background(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`)}); r.Status != EdgeCommandDone {
 		t.Fatalf("command after replace: %+v", r)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -803,7 +1162,7 @@ func TestEdgeCloseRoute(t *testing.T) {
 		t.Fatalf("close: %d %s", code, body)
 	}
 	f := readFrame(t, ws)
-	if got, _ := json.Marshal(f); string(got) != `{"reason":"revoked","type":"close","v":1}` {
+	if got, _ := json.Marshal(f); string(got) != `{"reason":"revoked","type":"close","v":2}` {
 		t.Fatalf("device got %s", got)
 	}
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -857,7 +1216,7 @@ func TestEdgeMCPForward(t *testing.T) {
 				continue
 			}
 			got <- m
-			resp, _ := json.Marshal(map[string]any{"v": 1, "type": "mcp_response", "id": m["id"], "status": 201, "body": map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"tools": []any{}}}})
+			resp, _ := json.Marshal(map[string]any{"v": 2, "type": "mcp_response", "id": m["id"], "status": 201, "body": map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"tools": []any{}}}})
 			_ = ws.WriteMessage(websocket.TextMessage, resp)
 		}
 	}()
@@ -866,7 +1225,7 @@ func TestEdgeMCPForward(t *testing.T) {
 		t.Fatalf("forward: %d %s", code, body)
 	}
 	m := <-got
-	if m["v"] != float64(1) || m["resource"] != "local" || m["headers"] != nil {
+	if m["v"] != float64(2) || m["resource"] != "local" || m["headers"] != nil {
 		t.Fatalf("mcp_request frame %v", m)
 	}
 	if bb, _ := json.Marshal(m["body"]); string(bb) != `{"id":1,"jsonrpc":"2.0","method":"tools/list"}` {
@@ -948,12 +1307,12 @@ func TestEdgePushWelcomeAndShutdown(t *testing.T) {
 		t.Fatal("push welcome failed")
 	}
 	f := readFrame(t, ws)
-	if got, _ := json.Marshal(f); string(got) != `{"accepted":{"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":65536},"pending":{},"queued":0,"type":"welcome","v":1}` {
+	if got, _ := json.Marshal(f); string(got) != `{"accepted":{"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","epoch":1,"generation":1,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":65536,"replay_burst":50,"replay_per_s":20},"pending":{},"queued":0,"type":"welcome","v":2}` {
 		t.Fatalf("pushed welcome %s", got)
 	}
-	srv.CloseAllEdge(EdgeCloseServerShutdown)
+	srv.Drain(t.Context(), EdgeDrainOptions{Window: 50 * time.Millisecond, FlushTimeout: time.Second})
 	f = readFrame(t, ws)
-	if f["type"] != "close" || f["reason"] != "server_shutdown" {
+	if f["type"] != "close" || f["reason"] != "server_shutdown" || f["reconnect_after_ms"].(float64) < 1000 {
 		t.Fatalf("shutdown frame %v", f)
 	}
 	expectClosed(t, ws)
