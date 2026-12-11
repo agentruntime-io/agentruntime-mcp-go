@@ -16,8 +16,8 @@ import (
 )
 
 type fakeOrchestrator struct {
-	mu      sync.Mutex
-	online  []map[string]string
+	mu       sync.Mutex
+	online   []map[string]string
 	complete []map[string]any
 }
 

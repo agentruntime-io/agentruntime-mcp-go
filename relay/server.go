@@ -1,9 +1,6 @@
 package relay
 
-
-
 import (
-
 	"context"
 
 	"encoding/json"
@@ -22,53 +19,41 @@ import (
 
 	"time"
 
-
-
 	"github.com/google/uuid"
 
 	"github.com/gorilla/websocket"
-
 )
-
-
 
 const (
+	MCPConnectPath = "/v1/connect"
 
-	MCPConnectPath       = "/v1/connect"
+	HarnessConnectPath = "/v1/harness/connect"
 
-	HarnessConnectPath   = "/v1/harness/connect"
+	MCPInstancePrefix = "/relay/mcp/instances/"
 
-	MCPInstancePrefix    = "/relay/mcp/instances/"
+	HarnessWorkerPrefix = "/relay/harness/workers/"
 
-	HarnessWorkerPrefix  = "/relay/harness/workers/"
+	HarnessPickPath = "/relay/harness/pick"
 
-	HarnessPickPath      = "/relay/harness/pick"
-
-	defaultMCPForwardTO  = 120 // seconds
+	defaultMCPForwardTO = 120 // seconds
 
 )
-
-
 
 var upgrader = websocket.Upgrader{
 
 	CheckOrigin: func(r *http.Request) bool { return true },
-
 }
 
-
-
 type ServerConfig struct {
+	AuthToken string // required on every route except harness connect, which also takes a user token; empty disables the relay-token path
 
-	AuthToken            string // required on every route except harness connect, which also takes a user token; empty disables the relay-token path
+	UserVerifier UserTokenVerifier // optional: lets an IDE connect harness workers with its user token instead of AuthToken
 
-	UserVerifier         UserTokenVerifier // optional: lets an IDE connect harness workers with its user token instead of AuthToken
-
-	PublicBaseURL        string // https://relay.example.com — used for canonical_url callbacks
+	PublicBaseURL string // https://relay.example.com — used for canonical_url callbacks
 
 	OrchestratorCallback *OrchestratorCallback
 
-	ControlCallback      *ControlCallback
+	ControlCallback *ControlCallback
 
 	// EdgeBackend verifies device keys and takes announcements, connectivity, events and state for the Edge
 	// connect route (edge.go). Without one, every device connect answers 503.
@@ -96,15 +81,10 @@ type ServerConfig struct {
 	EdgeReplayPerSecond int
 }
 
-
-
 type Server struct {
-
-	Hub    *Hub
+	Hub *Hub
 
 	Config ServerConfig
-
-
 
 	heartbeatOnce sync.Once
 
@@ -125,8 +105,6 @@ type Server struct {
 // path is not served. The handler authenticates devices itself (the MQTT CONNECT carries the device key).
 func (s *Server) SetEdgeMQTTHandler(h http.Handler) { s.edgeMQTT = h }
 
-
-
 func NewServer(cfg ServerConfig) *Server {
 
 	h := DefaultHub
@@ -140,8 +118,6 @@ func NewServer(cfg ServerConfig) *Server {
 	return &Server{Hub: h, Config: cfg}
 
 }
-
-
 
 // RegisterRoutes mounts every relay route behind authentication. Register new relay routes here and nowhere
 // else, so none can be reachable without credentials. The relay token guards every route; harness connect also
@@ -184,8 +160,6 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	}
 }
 
-
-
 func (s *Server) startHeartbeat() {
 
 	s.heartbeatOnce.Do(func() {
@@ -196,12 +170,9 @@ func (s *Server) startHeartbeat() {
 
 }
 
-
-
 func (s *Server) onMCPOffline(c *Conn, reason string) {
 
 	s.classicRelease(ClassicKindMCP, c.InstanceID, c)
-
 
 	if c == nil || s.Config.ControlCallback == nil {
 
@@ -215,12 +186,9 @@ func (s *Server) onMCPOffline(c *Conn, reason string) {
 
 }
 
-
-
 func (s *Server) onHarnessOffline(c *Conn, reason string) {
 
 	s.classicRelease(ClassicKindHarness, c.WorkerID, c)
-
 
 	if c == nil {
 
@@ -231,8 +199,6 @@ func (s *Server) onHarnessOffline(c *Conn, reason string) {
 	log.Printf("relay: harness worker %s offline (%s)", c.WorkerID, reason)
 
 }
-
-
 
 func (s *Server) instanceCanonicalURL(instanceID string) string {
 
@@ -247,8 +213,6 @@ func (s *Server) instanceCanonicalURL(instanceID string) string {
 	return base + MCPInstancePrefix + instanceID
 
 }
-
-
 
 func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 
@@ -274,8 +238,6 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 
 	userID := strings.TrimSpace(r.URL.Query().Get("user_id"))
 
-
-
 	ws, err := upgrader.Upgrade(w, r, nil)
 
 	if err != nil {
@@ -284,19 +246,17 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 
 	}
 
-
-
 	conn := &Conn{
 
-		ID:         uuid.NewString(),
+		ID: uuid.NewString(),
 
 		InstanceID: instanceID,
 
-		TenantID:   tenantID,
+		TenantID: tenantID,
 
-		UserID:     userID,
+		UserID: userID,
 
-		Mux:        NewRequestMultiplexer(0),
+		Mux: NewRequestMultiplexer(0),
 	}
 	attachWebSocket(conn, ws)
 	s.Hub.RegisterMCP(instanceID, conn)
@@ -332,20 +292,16 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 	}()
 
-
 	log.Printf("relay: MCP instance %s connected (tenant=%s)", instanceID, tenantID)
 
 	_ = conn.Send(mustJSON(map[string]any{
 
-		"type":          "mcp_connected",
+		"type": "mcp_connected",
 
-		"instance_id":   instanceID,
+		"instance_id": instanceID,
 
 		"canonical_url": s.instanceCanonicalURL(instanceID),
-
 	}))
-
-
 
 	for {
 
@@ -365,20 +321,16 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 
 }
 
-
-
 func (s *Server) dispatchMCPInbound(conn *Conn, msg []byte) {
 
 	var frame struct {
+		Type string `json:"type"`
 
-		Type   string          `json:"type"`
+		ID string `json:"id"`
 
-		ID     string          `json:"id"`
+		Body json.RawMessage `json:"body"`
 
-		Body   json.RawMessage `json:"body"`
-
-		Status int             `json:"status"`
-
+		Status int `json:"status"`
 	}
 
 	if err := json.Unmarshal(msg, &frame); err != nil {
@@ -403,8 +355,6 @@ func (s *Server) dispatchMCPInbound(conn *Conn, msg []byte) {
 	}
 
 }
-
-
 
 func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 
@@ -432,8 +382,6 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 
 	tier := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
 
-
-
 	ws, err := upgrader.Upgrade(w, r, nil)
 
 	if err != nil {
@@ -442,21 +390,19 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 
 	}
 
-
-
 	conn := &Conn{
 
-		ID:       uuid.NewString(),
+		ID: uuid.NewString(),
 
 		WorkerID: workerID,
 
 		TenantID: tenantID,
 
-		UserID:   userID,
+		UserID: userID,
 
 		Provider: provider,
 
-		Tier:     tier,
+		Tier: tier,
 	}
 	attachWebSocket(conn, ws)
 	if tier != "" {
@@ -486,12 +432,9 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 	}()
 
-
 	log.Printf("relay: harness worker %s connected (tenant=%s user=%s tier=%s)", workerID, tenantID, userID, tier)
 
 	_ = conn.Send(mustJSON(map[string]any{"type": "harness_registered", "worker_id": workerID}))
-
-
 
 	for {
 
@@ -511,34 +454,28 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 
 }
 
-
-
 func (s *Server) dispatchHarnessInbound(conn *Conn, msg []byte) {
 
 	var frame struct {
+		Type string `json:"type"`
 
-		Type         string   `json:"type"`
+		RunID string `json:"run_id"`
 
-		RunID        string   `json:"run_id"`
+		Status string `json:"status"`
 
-		Status       string   `json:"status"`
+		Result map[string]any `json:"result"`
 
-		Result       map[string]any `json:"result"`
+		Error string `json:"error"`
 
-		Error        string   `json:"error"`
-
-		WorkerID     string   `json:"worker_id"`
+		WorkerID string `json:"worker_id"`
 
 		Capabilities struct {
+			Tier string `json:"tier"`
 
-			Tier          string   `json:"tier"`
+			Providers []string `json:"providers"`
 
-			Providers     []string `json:"providers"`
-
-			MaxConcurrent int      `json:"max_concurrent"`
-
+			MaxConcurrent int `json:"max_concurrent"`
 		} `json:"capabilities"`
-
 	}
 
 	if err := json.Unmarshal(msg, &frame); err != nil {
@@ -582,8 +519,6 @@ func (s *Server) dispatchHarnessInbound(conn *Conn, msg []byte) {
 	}
 
 }
-
-
 
 func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 
@@ -633,8 +568,6 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 
 }
 
-
-
 // forwardMCPInstance forwards to a self-hosted instance this task holds: the route's own call, or one carried
 
 // from another router task.
@@ -661,18 +594,16 @@ func (s *Server) forwardMCPInstance(w http.ResponseWriter, r *http.Request, inst
 
 		"type": "mcp_request",
 
-		"id":   reqID,
+		"id": reqID,
 
 		"body": json.RawMessage(body),
 
 		"headers": map[string]string{
 
-			"authorization":     s.downstreamAuthorization(r),
+			"authorization": s.downstreamAuthorization(r),
 
 			"x-mcp-instance-id": instanceID,
-
 		},
-
 	}
 
 	if err := conn.Send(mustJSON(frame)); err != nil {
@@ -685,8 +616,6 @@ func (s *Server) forwardMCPInstance(w http.ResponseWriter, r *http.Request, inst
 
 	}
 
-
-
 	if wait := strings.TrimSpace(r.Header.Get("X-Relay-Async")); wait == "1" || strings.EqualFold(wait, "true") {
 
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "forwarded", "id": reqID})
@@ -694,8 +623,6 @@ func (s *Server) forwardMCPInstance(w http.ResponseWriter, r *http.Request, inst
 		return
 
 	}
-
-
 
 	resp, timedOut := conn.Mux.WaitResponse(respCh)
 	if timedOut {
@@ -729,8 +656,6 @@ func forwardStatus(status int) (int, bool) {
 	}
 	return status, true
 }
-
-
 
 func (s *Server) handleHarnessPick(w http.ResponseWriter, r *http.Request) {
 
@@ -768,19 +693,16 @@ func (s *Server) handleHarnessPick(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 
-		"worker_id":      conn.WorkerID,
+		"worker_id": conn.WorkerID,
 
-		"tier":           conn.Tier,
+		"tier": conn.Tier,
 
-		"active_jobs":    conn.ActiveJobs,
+		"active_jobs": conn.ActiveJobs,
 
 		"max_concurrent": conn.MaxConcurrent,
-
 	})
 
 }
-
-
 
 func (s *Server) handleHarnessRun(w http.ResponseWriter, r *http.Request) {
 
@@ -836,8 +758,6 @@ func (s *Server) handleHarnessRun(w http.ResponseWriter, r *http.Request) {
 
 }
 
-
-
 // dispatchHarnessRun sends a run to a worker this task holds: the route's own call, or one carried from another
 
 // router task.
@@ -884,8 +804,6 @@ func (s *Server) dispatchHarnessRun(w http.ResponseWriter, workerID string, conn
 
 }
 
-
-
 func writeJSON(w http.ResponseWriter, code int, v any) {
 
 	w.Header().Set("Content-Type", "application/json")
@@ -895,8 +813,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 
 }
-
-
 
 func mustJSON(v any) []byte {
 
@@ -912,8 +828,6 @@ func mustJSON(v any) []byte {
 
 }
 
-
-
 func AuthTokenFromEnv(getenv func(string) string) string {
 
 	if getenv == nil {
@@ -926,8 +840,6 @@ func AuthTokenFromEnv(getenv func(string) string) string {
 
 }
 
-
-
 func PublicBaseURLFromEnv(getenv func(string) string) string {
 
 	if getenv == nil {
@@ -939,5 +851,3 @@ func PublicBaseURLFromEnv(getenv func(string) string) string {
 	return strings.TrimRight(strings.TrimSpace(getenv("RELAY_PUBLIC_BASE_URL")), "/")
 
 }
-
-
