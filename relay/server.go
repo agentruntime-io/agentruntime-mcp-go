@@ -20,6 +20,8 @@ import (
 
 	"sync"
 
+	"time"
+
 
 
 	"github.com/google/uuid"
@@ -68,6 +70,23 @@ type ServerConfig struct {
 
 	ControlCallback      *ControlCallback
 
+	// EdgeBackend verifies device keys and takes announcements, connectivity, events and state for the Edge
+	// connect route (edge.go). Without one, every device connect answers 503.
+	EdgeBackend EdgeBackend
+	// EdgeMCPFrameBytes caps mcp_request and mcp_response frames on an Edge connection that serves an accepted
+	// mcp_server resource and announced in hello that it takes larger frames (ar connect does). Zero means
+	// EdgeDefaultMCPFrameBytes (4 MB); values are clamped to [EdgeMaxFrameBytes, EdgeMaxMCPFrameBytes]. Every
+	// other frame, and every frame of a device connection, stays at EdgeMaxFrameBytes (64 KB).
+	EdgeMCPFrameBytes int
+	// EdgeMCPConcurrency caps the MCP calls in flight to one endpoint; more are answered 429. Zero means
+	// EdgeDefaultMCPConcurrency (4).
+	EdgeMCPConcurrency int
+	// EdgeMQTTWebSocket and EdgeMQTTAddr switch on the Edge MQTT transport (Phase 4): MQTT over WebSocket at
+	// EdgeMQTTPath, and a plain MQTT TCP listener on EdgeMQTTAddr for a TLS-terminating network load balancer. Both
+	// off by default. The relay only carries the settings: the broker is package relay/edgemqtt, which mounts its
+	// WebSocket handler with SetEdgeMQTTHandler (RunWithRouter does this when either is set).
+	EdgeMQTTWebSocket bool
+	EdgeMQTTAddr      string
 }
 
 
@@ -82,7 +101,17 @@ type Server struct {
 
 	heartbeatOnce sync.Once
 
+	edgeOnce sync.Once
+	edge     *edgeTable
+	// Edge timings; zero means the defaults (ping every 30 s, evict after 90 s of silence, hello within 30 s).
+	edgePing, edgeStale, edgeHelloWait time.Duration
+	// edgeMQTT serves EdgeMQTTPath when set (SetEdgeMQTTHandler).
+	edgeMQTT http.Handler
 }
+
+// SetEdgeMQTTHandler mounts h at EdgeMQTTPath (MQTT over WebSocket). Call it before RegisterRoutes; without it the
+// path is not served. The handler authenticates devices itself (the MQTT CONNECT carries the device key).
+func (s *Server) SetEdgeMQTTHandler(h http.Handler) { s.edgeMQTT = h }
 
 
 
@@ -104,7 +133,8 @@ func NewServer(cfg ServerConfig) *Server {
 
 // RegisterRoutes mounts every relay route behind authentication. Register new relay routes here and nowhere
 // else, so none can be reachable without credentials. The relay token guards every route; harness connect also
-// takes a user token when UserVerifier is set.
+// takes a user token when UserVerifier is set; Edge device connect takes only a device key that EdgeBackend
+// verifies (never the relay token).
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	s.startHeartbeat()
@@ -131,6 +161,15 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc(HarnessPickPath, s.requireAuth(s.handleHarnessPick))
 
+	if s.Config.EdgeBackend == nil {
+		log.Printf("relay: no Edge backend configured; device connects will answer 503")
+	}
+	mux.HandleFunc(EdgeConnectPath, s.handleEdgeConnect)
+	mux.HandleFunc(EdgeEndpointPrefix, s.requireAuth(s.handleEdgeEndpoint))
+	mux.HandleFunc(EdgeResourcePrefix, s.requireAuth(s.handleEdgeResource))
+	if s.edgeMQTT != nil {
+		mux.Handle(EdgeMQTTPath, s.edgeMQTT)
+	}
 }
 
 
@@ -149,6 +188,9 @@ func (s *Server) startHeartbeat() {
 
 func (s *Server) onMCPOffline(c *Conn, reason string) {
 
+	s.classicRelease(ClassicKindMCP, c.InstanceID, c)
+
+
 	if c == nil || s.Config.ControlCallback == nil {
 
 		return
@@ -164,6 +206,9 @@ func (s *Server) onMCPOffline(c *Conn, reason string) {
 
 
 func (s *Server) onHarnessOffline(c *Conn, reason string) {
+
+	s.classicRelease(ClassicKindHarness, c.WorkerID, c)
+
 
 	if c == nil {
 
@@ -240,17 +285,11 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 		UserID:     userID,
 
 		Mux:        NewRequestMultiplexer(0),
-
-		Send: func(b []byte) error {
-
-			return ws.WriteMessage(websocket.TextMessage, b)
-
-		},
-
 	}
-
+	attachWebSocket(conn, ws)
 	s.Hub.RegisterMCP(instanceID, conn)
 
+	s.classicClaim(ClassicKindMCP, instanceID, conn)
 	if s.Config.ControlCallback != nil {
 
 		if url := s.instanceCanonicalURL(instanceID); url != "" {
@@ -264,21 +303,22 @@ func (s *Server) handleMCPConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
+		// Only the session the hub still holds reports the instance offline: one a reconnect replaced, or one the
+		// heartbeat already evicted (and reported), must not.
+		owned := s.Hub.UnregisterMCPConn(instanceID, conn)
 
-		s.Hub.UnregisterMCP(instanceID)
+		if owned {
 
-		if s.Config.ControlCallback != nil {
-
-			cb := s.Config.ControlCallback
-
-			go cb.NotifyInstanceDisconnected(context.Background(), instanceID, tenantID, "disconnect")
+			s.classicRelease(ClassicKindMCP, instanceID, conn)
 
 		}
 
-		_ = ws.Close()
-
+		if owned && s.Config.ControlCallback != nil {
+			cb := s.Config.ControlCallback
+			go cb.NotifyInstanceDisconnected(context.Background(), instanceID, tenantID, "disconnect")
+		}
+		conn.Close()
 	}()
-
 
 
 	log.Printf("relay: MCP instance %s connected (tenant=%s)", instanceID, tenantID)
@@ -345,8 +385,7 @@ func (s *Server) dispatchMCPInbound(conn *Conn, msg []byte) {
 
 		if conn != nil && conn.Mux != nil && frame.ID != "" {
 
-			conn.Mux.Complete(frame.ID, frame.Body)
-
+			conn.Mux.CompleteWithStatus(frame.ID, frame.Status, frame.Body)
 		}
 
 	}
@@ -406,15 +445,8 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 		Provider: provider,
 
 		Tier:     tier,
-
-		Send: func(b []byte) error {
-
-			return ws.WriteMessage(websocket.TextMessage, b)
-
-		},
-
 	}
-
+	attachWebSocket(conn, ws)
 	if tier != "" {
 
 		conn.Tier = tier
@@ -422,6 +454,8 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.Hub.RegisterHarness(workerID, conn)
+
+	s.classicClaim(ClassicKindHarness, workerID, conn)
 
 	if s.Config.OrchestratorCallback != nil {
 
@@ -432,13 +466,13 @@ func (s *Server) handleHarnessConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
+		if s.Hub.UnregisterHarnessConn(workerID, conn) {
 
-		s.Hub.UnregisterHarness(workerID)
+			s.classicRelease(ClassicKindHarness, workerID, conn)
 
-		_ = ws.Close()
-
+		}
+		conn.Close()
 	}()
-
 
 
 	log.Printf("relay: harness worker %s connected (tenant=%s user=%s tier=%s)", workerID, tenantID, userID, tier)
@@ -564,12 +598,36 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 	conn, ok := s.Hub.GetMCP(instanceID)
 
 	if !ok {
+		// Another router task may hold the instance (classic_registry.go).
+
+		if s.forwardInstanceMCPRemote(w, r, instanceID) {
+
+			return
+
+		}
+
+		// Not a self-hosted instance: it may be an mcp_server resource of a connected Edge endpoint (ar connect).
+		if s.forwardEdgeMCP(w, r, instanceID) {
+			return
+		}
 
 		http.Error(w, "connector not connected", http.StatusServiceUnavailable)
 
 		return
 
 	}
+
+	s.forwardMCPInstance(w, r, instanceID, conn)
+
+}
+
+
+
+// forwardMCPInstance forwards to a self-hosted instance this task holds: the route's own call, or one carried
+
+// from another router task.
+
+func (s *Server) forwardMCPInstance(w http.ResponseWriter, r *http.Request, instanceID string, conn *Conn) {
 
 	body, err := io.ReadAll(r.Body)
 
@@ -582,15 +640,11 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqID := uuid.NewString()
-
-	if conn.Mux == nil {
-
-		conn.Mux = NewRequestMultiplexer(0)
-
+	if conn.Mux == nil { // RegisterMCP always sets one
+		http.Error(w, "connector not connected", http.StatusServiceUnavailable)
+		return
 	}
-
-	respCh := conn.Mux.Register(reqID)
-
+	respCh := conn.Mux.RegisterResponse(reqID)
 	frame := map[string]any{
 
 		"type": "mcp_request",
@@ -631,24 +685,37 @@ func (s *Server) handleMCPForward(w http.ResponseWriter, r *http.Request) {
 
 
 
-	respBody, ok := conn.Mux.Wait(respCh)
-
-	if !ok {
-
+	resp, timedOut := conn.Mux.WaitResponse(respCh)
+	if timedOut {
 		conn.Mux.Cancel(reqID)
-
 		http.Error(w, "relay response timeout", http.StatusGatewayTimeout)
-
 		return
-
 	}
-
+	if resp.Err != nil {
+		http.Error(w, "connector disconnected before it answered", http.StatusBadGateway)
+		return
+	}
+	status, ok := forwardStatus(resp.Status)
+	if !ok {
+		log.Printf("relay: MCP instance %s answered with invalid status %d", instanceID, resp.Status)
+		http.Error(w, "connector answered with an invalid status", http.StatusBadGateway)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(resp.Body)
+}
 
-	w.WriteHeader(http.StatusOK)
-
-	_, _ = w.Write(respBody)
-
+// forwardStatus is the HTTP status to answer with for the status an mcp_response frame carried: 200 when the
+// connector sent none, the connector's own when it is a final status (200-599), and not ok otherwise.
+func forwardStatus(status int) (int, bool) {
+	if status == 0 {
+		return http.StatusOK, true
+	}
+	if status < 200 || status > 599 {
+		return 0, false
+	}
+	return status, true
 }
 
 
@@ -677,7 +744,7 @@ func (s *Server) handleHarnessPick(w http.ResponseWriter, r *http.Request) {
 
 	tier := strings.TrimSpace(r.URL.Query().Get("tier"))
 
-	conn, ok := s.Hub.PickSharedWorker(tenantID, provider, tier)
+	conn, ok := s.pickHarnessWorker(r.Context(), tenantID, provider, tier)
 
 	if !ok {
 
@@ -731,6 +798,12 @@ func (s *Server) handleHarnessRun(w http.ResponseWriter, r *http.Request) {
 
 	if !ok {
 
+		if s.dispatchHarnessRunRemote(w, r, workerID) {
+
+			return
+
+		}
+
 		http.Error(w, "harness worker not connected", http.StatusServiceUnavailable)
 
 		return
@@ -746,6 +819,18 @@ func (s *Server) handleHarnessRun(w http.ResponseWriter, r *http.Request) {
 		return
 
 	}
+
+	s.dispatchHarnessRun(w, workerID, conn, body)
+
+}
+
+
+
+// dispatchHarnessRun sends a run to a worker this task holds: the route's own call, or one carried from another
+
+// router task.
+
+func (s *Server) dispatchHarnessRun(w http.ResponseWriter, workerID string, conn *Conn, body []byte) {
 
 	var job map[string]any
 

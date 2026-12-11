@@ -1,0 +1,86 @@
+package relay
+
+// The transport under one edge session. The session (edge_conn.go) speaks the v1 frames; a wire only moves them.
+// The WebSocket wire is /v1/edge/connect. Other transports (MQTT, Phase 4) implement EdgeWire in their own package.
+
+import (
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// EdgeWire carries the v1 frames of one device connection.
+type EdgeWire interface {
+	// ReadFrame blocks for the next frame from the device. text is false for a frame the protocol does not use
+	// (a binary WebSocket frame). An error ends the session; an error whose Timeout() is true (net.Error) reads as
+	// heartbeat_timeout.
+	ReadFrame() (data []byte, text bool, err error)
+	// WriteFrame sends one frame to the device. Safe for concurrent use.
+	WriteFrame(b []byte) error
+	// SendClose ends the transport politely after the protocol's close frame (WebSocket: close 1000 <reason>).
+	SendClose(reason string)
+	// Close drops the transport at once; a ReadFrame in progress returns an error.
+	Close() error
+	// SetReadLimit sets the largest frame ReadFrame accepts. Called only from the read loop.
+	SetReadLimit(n int64)
+	// SetReadDeadline bounds the next ReadFrame. Called only from the read loop, and only when OwnsKeepalive is
+	// false.
+	SetReadDeadline(t time.Time) error
+	// OwnsKeepalive reports that the transport keeps the connection alive and drops a silent device itself (MQTT
+	// keepalive). The session then sends no ping frames and sets no read deadline.
+	OwnsKeepalive() bool
+	// Transport names the transport in connectivity reports: EdgeTransportWS or EdgeTransportMQTT. Only a WebSocket
+	// connection may serve local MCP servers (mcp_server resources).
+	Transport() string
+}
+
+// EdgeWireRegistrar is an optional EdgeWire extension. EdgeRegistered is called once, when the session is in the
+// connection table (and claimed in the registry) and before it reads a frame: from then on the endpoint's previous
+// connection is being replaced by this one. The MQTT broker waits for it before its own client takeover.
+type EdgeWireRegistrar interface {
+	EdgeRegistered()
+}
+
+// wsEdgeWire is the WebSocket wire. gorilla/websocket allows one writer at a time, so writes take one lock and
+// carry the relay's write deadline.
+type wsEdgeWire struct {
+	ws *websocket.Conn
+	mu sync.Mutex
+}
+
+func newWSEdgeWire(ws *websocket.Conn) *wsEdgeWire { return &wsEdgeWire{ws: ws} }
+
+func (w *wsEdgeWire) ReadFrame() ([]byte, bool, error) {
+	mt, data, err := w.ws.ReadMessage()
+	return data, mt == websocket.TextMessage, err
+}
+
+func (w *wsEdgeWire) WriteFrame(b []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.ws.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
+	return w.ws.WriteMessage(websocket.TextMessage, b)
+}
+
+func (w *wsEdgeWire) SendClose(reason string) {
+	_ = w.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason), time.Now().Add(time.Second))
+}
+
+func (w *wsEdgeWire) Close() error                      { return w.ws.Close() }
+func (w *wsEdgeWire) SetReadLimit(n int64)              { w.ws.SetReadLimit(n) }
+func (w *wsEdgeWire) SetReadDeadline(t time.Time) error { return w.ws.SetReadDeadline(t) }
+func (w *wsEdgeWire) OwnsKeepalive() bool               { return false }
+func (w *wsEdgeWire) Transport() string                 { return EdgeTransportWS }
+
+// attachEdgeWire wires c to an edge wire: a failed write leaves the wire unusable, so it closes the session.
+func attachEdgeWire(c *Conn, w EdgeWire) {
+	c.Send = func(b []byte) error {
+		err := w.WriteFrame(b)
+		if err != nil {
+			c.Close()
+		}
+		return err
+	}
+	c.closer = w.Close
+}

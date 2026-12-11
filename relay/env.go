@@ -3,6 +3,7 @@ package relay
 import (
 	"log"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -29,6 +30,18 @@ type RouterEnv struct {
 	// takes a user token when RELAY_USER_JWT_* is set (see UserJWTFromEnv). When no credential is configured
 	// the relay rejects every request (fail closed).
 	AuthToken string
+
+	// Edge MCP limits (0 = the defaults): RELAY_EDGE_MCP_FRAME_BYTES caps mcp_request and mcp_response frames of
+	// connections that serve a local MCP server (default 4 MB); RELAY_EDGE_MCP_CONCURRENCY caps MCP calls in
+	// flight per endpoint (default 4).
+	EdgeMCPFrameBytes  int
+	EdgeMCPConcurrency int
+
+	// Edge MQTT listeners (Phase 4), both off by default: RELAY_EDGE_MQTT_WEBSOCKET=true serves MQTT over WebSocket
+	// at EdgeMQTTPath on the router's own listener; RELAY_EDGE_MQTT_ADDR (e.g. ":1883") opens a plain MQTT TCP
+	// listener for a TLS-terminating network load balancer (never expose it directly).
+	EdgeMQTTWebSocket bool
+	EdgeMQTTAddr      string
 }
 
 // UserJWTFromEnv reads the settings for verifying an IDE user's platform access token on harness connect:
@@ -59,6 +72,12 @@ func LoadRouterEnv() RouterEnv {
 		InternalToken:   strings.TrimSpace(os.Getenv("MCP_CONTROL_INTERNAL_TOKEN")),
 		PublicBaseURL:   trimURL(os.Getenv("RELAY_PUBLIC_BASE_URL")),
 		AuthToken:       strings.TrimSpace(os.Getenv("RELAY_AUTH_TOKEN")),
+
+		EdgeMCPFrameBytes:  positiveIntEnv("RELAY_EDGE_MCP_FRAME_BYTES"),
+		EdgeMCPConcurrency: positiveIntEnv("RELAY_EDGE_MCP_CONCURRENCY"),
+
+		EdgeMQTTWebSocket: boolEnv("RELAY_EDGE_MQTT_WEBSOCKET"),
+		EdgeMQTTAddr:      strings.TrimSpace(os.Getenv("RELAY_EDGE_MQTT_ADDR")),
 	}
 	warnDeprecatedRouterEnv()
 	return env
@@ -68,8 +87,12 @@ func LoadRouterEnv() RouterEnv {
 func ServerConfigFromEnv() ServerConfig {
 	env := LoadRouterEnv()
 	cfg := ServerConfig{
-		AuthToken:     env.AuthToken,
-		PublicBaseURL: env.PublicBaseURL,
+		AuthToken:          env.AuthToken,
+		PublicBaseURL:      env.PublicBaseURL,
+		EdgeMCPFrameBytes:  env.EdgeMCPFrameBytes,
+		EdgeMCPConcurrency: env.EdgeMCPConcurrency,
+		EdgeMQTTWebSocket:  env.EdgeMQTTWebSocket,
+		EdgeMQTTAddr:       env.EdgeMQTTAddr,
 	}
 	if env.OrchestratorURL != "" {
 		cfg.OrchestratorCallback = NewOrchestratorCallback(env.OrchestratorURL, env.InternalToken)
@@ -78,6 +101,29 @@ func ServerConfigFromEnv() ServerConfig {
 		cfg.ControlCallback = NewControlCallback(env.ControlURL, env.InternalToken)
 	}
 	return cfg
+}
+
+// boolEnv reads a switch: 1, true, yes or on (any case) is true; anything else, unset included, is false.
+func boolEnv(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// positiveIntEnv reads a positive integer; unset is 0 (the default), anything else invalid is logged and 0.
+func positiveIntEnv(name string) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		log.Printf("relay: %s=%q is not a positive integer; using the default", name, raw)
+		return 0
+	}
+	return n
 }
 
 func trimURL(s string) string {

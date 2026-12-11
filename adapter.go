@@ -25,7 +25,8 @@ type Adapter interface {
 // tools are not affected.
 //
 // Do not write the route by hand: build an InboundWebhookSpec (Verify, EventType and EventKey
-// are the only vendor-specific parts) and call MountInboundWebhook. Pair it with TriggerAdapter
+// are the only vendor-specific parts, plus Enrich when the vendor's webhook carries only
+// metadata) and call MountInboundWebhook. Pair it with TriggerAdapter
 // to declare the events, and with InboundVendorAdapter when the platform registers the vendor
 // webhook.
 type WebhookAdapter interface {
