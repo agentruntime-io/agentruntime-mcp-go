@@ -1,0 +1,38 @@
+{
+  "name": "generic_switch",
+  "version": 1,
+  "title": "Generic MQTT switch",
+  "for": "Any MQTT switch whose topics and payloads can be set",
+  "vars": {
+    "state_topic": {"type": "string", "default": "stat/power", "pattern": "^[^/#+\\s][^#\\s]{0,127}$", "description": "Topic the device reports its state on, after edge/ext/<endpoint id>/ (+ and a final # allowed)"},
+    "command_topic": {"type": "string", "default": "cmnd/power", "pattern": "^[^/#+\\s][^#+\\s]{0,127}$", "description": "Topic the device takes commands on, after edge/ext/<endpoint id>/"},
+    "on_payload": {"type": "string", "default": "ON", "pattern": "^.{1,64}$", "description": "Payload meaning on, in both directions"},
+    "off_payload": {"type": "string", "default": "OFF", "pattern": "^.{1,64}$", "description": "Payload meaning off, in both directions"},
+    "state_path": {"type": "string", "default": "$text", "pattern": "^\\$.{0,127}$", "description": "Where the state is in the state payload: $text for the whole payload, or a path like $.state"}
+  },
+  "settings": {
+    "format": "lines",
+    "title": "Device MQTT settings",
+    "value": "Server: {mqtt_host}:{mqtt_port} (TLS, trusting Amazon Root CA 1)\nClient id: {endpoint_id}\nUser: {endpoint_id}\nPassword: {key}\nState topic: edge/ext/{endpoint_id}/{state_topic}\nCommand topic: edge/ext/{endpoint_id}/{command_topic}"
+  },
+  "mapping": {
+    "v": 1,
+    "resources": {
+      "switch": {
+        "name": "Switch",
+        "state_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}},
+        "state": [
+          {"topic": "{base}/{state_topic}",
+           "set": {"on": {"path": "{state_path}", "type": "enum", "map": {"{on_payload}": true, "{off_payload}": false}}}, "merge": true}
+        ],
+        "commands": {
+          "set": {"description": "Turn the switch on or off", "class": "undoable", "delivery": "desired_state",
+                  "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"], "additionalProperties": false},
+                  "publish": {"topic": "{base}/{command_topic}", "text": {"$map": "{args.on}", "cases": {"true": "{on_payload}", "false": "{off_payload}"}}},
+                  "confirm_by": {"state": {"field": "on", "equals": "{args.on}"}},
+                  "timeout_s": 10}
+        }
+      }
+    }
+  }
+}

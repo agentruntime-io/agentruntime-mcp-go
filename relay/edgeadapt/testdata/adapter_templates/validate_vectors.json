@@ -1,0 +1,5803 @@
+[
+  {
+    "name": "unknown field",
+    "mapping": {
+      "bogus": 1,
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "",
+    "error_message_contains": "unknown field"
+  },
+  {
+    "name": "version",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 2,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "v",
+    "error_message_contains": "must be 1"
+  },
+  {
+    "name": "unknown var placeholder",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {nope}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "name",
+    "error_message_contains": "no such placeholder"
+  },
+  {
+    "name": "topic outside base",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "shellies/x/status"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "state[0].topic",
+    "error_message_contains": "{base}/"
+  },
+  {
+    "name": "wildcard in publish topic",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/+/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "publish.topic",
+    "error_message_contains": "no + or #"
+  },
+  {
+    "name": "# not last",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/#/x"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "topic",
+    "error_message_contains": "# only at the end"
+  },
+  {
+    "name": "partial wildcard",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/a+"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "topic",
+    "error_message_contains": "whole topic level"
+  },
+  {
+    "name": "command placeholder in topic",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/{seq}"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "publish.topic",
+    "error_message_contains": "cannot be used in a topic"
+  },
+  {
+    "name": "bad jsonpath",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$..params",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "root",
+    "error_message_contains": "recursive descent"
+  },
+  {
+    "name": "set field not in schema",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                },
+                "volts": {
+                  "path": "$.voltage"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "set.volts",
+    "error_message_contains": "not a property of state_schema"
+  },
+  {
+    "name": "schema without properties",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "state_schema",
+    "error_message_contains": "must declare properties"
+  },
+  {
+    "name": "schema remote ref",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "$ref": "https://example.com/s.json"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "payload_schema",
+    "error_message_contains": "must start with #"
+  },
+  {
+    "name": "schema draft",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "properties": {
+                  "on": {}
+                },
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "input_schema",
+    "error_message_contains": "2020-12"
+  },
+  {
+    "name": "schema does not compile",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "properties": {
+                  "on": {}
+                },
+                "type": 7
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "input_schema",
+    "error_message_contains": ""
+  },
+  {
+    "name": "delivery confirmed",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "confirmed",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "delivery",
+    "error_message_contains": "online_only or desired_state"
+  },
+  {
+    "name": "delivery queue",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "queue_until_expiry",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "delivery",
+    "error_message_contains": "online_only or desired_state"
+  },
+  {
+    "name": "journal tracking",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10,
+              "tracking": "journal"
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "tracking",
+    "error_message_contains": "journal"
+  },
+  {
+    "name": "queue on online_only",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "online_only",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "max_queue_s": 60,
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "max_queue_s",
+    "error_message_contains": "online_only"
+  },
+  {
+    "name": "class missing",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "class",
+    "error_message_contains": "read_only, undoable or final"
+  },
+  {
+    "name": "arg not declared",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}",
+                    "x": "{args.level}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "publish.json",
+    "error_message_contains": "not a declared argument"
+  },
+  {
+    "name": "no input_schema means no args",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "publish.json",
+    "error_message_contains": "not a declared argument"
+  },
+  {
+    "name": "command placeholder outside a command",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "{seq}",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "on_connect[0]",
+    "error_message_contains": "only allowed in a command"
+  },
+  {
+    "name": "json and text",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "text": "x",
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "publish",
+    "error_message_contains": "exactly one of json and text"
+  },
+  {
+    "name": "qos 2",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "qos": 2,
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "qos",
+    "error_message_contains": "0 or 1"
+  },
+  {
+    "name": "confirm state field",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "state": {
+                  "equals": "{args.on}",
+                  "field": "nope"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "confirm_by.state.field",
+    "error_message_contains": "not a property"
+  },
+  {
+    "name": "confirm two kinds",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "none": true,
+                "state": {}
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "confirm_by",
+    "error_message_contains": "exactly one"
+  },
+  {
+    "name": "reply without match",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {},
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "reply.match",
+    "error_message_contains": "needs a match"
+  },
+  {
+    "name": "timeout",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 0
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "timeout_s",
+    "error_message_contains": "from 1"
+  },
+  {
+    "name": "bad type",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "bool"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "set.on.type",
+    "error_message_contains": "boolean, number"
+  },
+  {
+    "name": "enum without map",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "enum"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "map",
+    "error_message_contains": "needs a map"
+  },
+  {
+    "name": "ts unit",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "h"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "ts.unit",
+    "error_message_contains": "s or ms"
+  },
+  {
+    "name": "dedupe window",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 61,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "dedupe_window_s",
+    "error_message_contains": "from 0"
+  },
+  {
+    "name": "resource key",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "Switch-0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "resources.Switch-0",
+    "error_message_contains": "must match"
+  },
+  {
+    "name": "event name",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "Input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "events.Input",
+    "error_message_contains": "must match"
+  },
+  {
+    "name": "online payloads",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "true",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "online",
+    "error_message_contains": "two different"
+  },
+  {
+    "name": "reserved var",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0,
+        "seq": 1
+      }
+    },
+    "error_path_contains": "vars.seq",
+    "error_message_contains": "reserved"
+  },
+  {
+    "name": "empty resource",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "empty": {
+          "name": "x"
+        },
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "resources.empty",
+    "error_message_contains": "at least one"
+  },
+  {
+    "name": "no resources",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {},
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "resources",
+    "error_message_contains": "at least one resource"
+  },
+  {
+    "name": "desired without schema args",
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch0": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "desired": {
+            "publish": {
+              "json": {
+                "x": "{args.nope}"
+              },
+              "topic": "{base}/rpc"
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    },
+    "error_path_contains": "desired.publish",
+    "error_message_contains": "not a declared argument"
+  },
+  {
+    "name": "spec example is valid",
+    "mapping": {
+      "v": 1,
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "vars": {
+        "channel": 0
+      },
+      "online": {
+        "topic": "{base}/online",
+        "online": "true",
+        "offline": "false"
+      },
+      "on_connect": [
+        {
+          "topic": "{base}/command",
+          "text": "status_update"
+        }
+      ],
+      "resources": {
+        "switch0": {
+          "name": "Switch {channel}",
+          "state_schema": {
+            "type": "object",
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              }
+            }
+          },
+          "state": [
+            {
+              "topic": "{base}/status/switch:{channel}",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              }
+            },
+            {
+              "topic": "{base}/events/rpc",
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                }
+              },
+              "merge": true
+            }
+          ],
+          "events": {
+            "input": {
+              "topic": "{base}/events/rpc",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              },
+              "payload_schema": {
+                "type": "object",
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up"
+                    ]
+                  }
+                }
+              },
+              "dedupe_window_s": 2
+            }
+          },
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "delivery": "desired_state",
+              "input_schema": {
+                "type": "object",
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "additionalProperties": false
+              },
+              "publish": {
+                "topic": "{base}/rpc",
+                "json": {
+                  "id": "{seq}",
+                  "src": "{base}/ar",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  }
+                }
+              },
+              "confirm_by": {
+                "reply": {
+                  "topic": "{base}/ar/rpc",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "error": "$.error.message"
+                }
+              },
+              "timeout_s": 10
+            }
+          }
+        }
+      }
+    },
+    "error_path_contains": "",
+    "error_message_contains": ""
+  }
+]
