@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -673,6 +674,12 @@ func (s *Server) VerifyEdgeKey(ctx context.Context, key string) (EdgeIdentity, e
 // transports (package relay/edgemqtt) call it; it blocks.
 func (s *Server) ServeEdgeWire(wire EdgeWire, id EdgeIdentity) { s.runEdgeSession(wire, id) }
 
+// edgeUpgrader is the device connect route's own upgrader. Devices are not browsers: the endpoint key in
+// Authorization proves the caller and no cookie is involved, so the Origin header is ignored whatever its value
+// (arduinoWebSockets sends "Origin: file://" by default; connectors#266). Kept apart from the shared upgrader so a
+// later Origin rule for browser routes cannot reach devices.
+var edgeUpgrader = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
 func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -696,9 +703,9 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "edge service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	ws, err := upgrader.Upgrade(w, r, nil)
+	ws, err := edgeUpgrader.Upgrade(w, r, nil)
 	if err != nil {
-		return
+		return // the upgrader has already answered (400 with its reason); never a 401 once the key is good
 	}
 	s.runEdgeSession(newWSEdgeWire(ws), id)
 }

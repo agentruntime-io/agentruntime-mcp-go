@@ -171,8 +171,13 @@ type client struct {
 
 func dialWS(t *testing.T, e *env) net.Conn {
 	t.Helper()
+	return dialWSHeader(t, e, nil)
+}
+
+func dialWSHeader(t *testing.T, e *env, h http.Header) net.Conn {
+	t.Helper()
 	d := websocket.Dialer{Subprotocols: []string{"mqtt"}}
-	c, resp, err := d.Dial("ws"+strings.TrimPrefix(e.ts.URL, "http")+relay.EdgeMQTTPath, nil)
+	c, resp, err := d.Dial("ws"+strings.TrimPrefix(e.ts.URL, "http")+relay.EdgeMQTTPath, h)
 	if err != nil {
 		t.Fatalf("ws dial: %v (%v)", err, resp)
 	}
@@ -414,6 +419,25 @@ func TestConnectRefusals(t *testing.T) {
 	}
 	if c, _, _ := e.be.snapshot(); len(c) != 0 {
 		t.Fatalf("connectivity after refusals: %+v", c)
+	}
+}
+
+// connectors#266: MQTT over WebSocket ignores the Origin header too; the key in CONNECT decides.
+func TestWSIgnoresOrigin(t *testing.T) {
+	e := newEnv(t, "")
+	for _, origin := range []string{"file://", "null", "https://attacker.example"} {
+		h := http.Header{"Origin": {origin}}
+		c := newClient(t, dialWSHeader(t, e, h), 4)
+		if ack := c.connect("ep_1", key1, true, 60); ack.ReasonCode != 0 {
+			t.Fatalf("Origin %q with a valid key: connack %#x", origin, ack.ReasonCode)
+		}
+		_ = c.conn.Close()
+
+		c = newClient(t, dialWSHeader(t, e, h), 4)
+		if ack := c.connect("ep_1", "are_ep_1_wrong", true, 60); ack.ReasonCode != 0x05 {
+			t.Fatalf("Origin %q with a bad key: connack %#x, want 0x05", origin, ack.ReasonCode)
+		}
+		c.expectEnd()
 	}
 }
 
