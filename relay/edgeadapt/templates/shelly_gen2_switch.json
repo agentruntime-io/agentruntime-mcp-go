@@ -1,0 +1,61 @@
+{
+  "name": "shelly_gen2_switch",
+  "version": 1,
+  "title": "Shelly Gen2/Gen3 switch",
+  "for": "Shelly Plus, Pro and Gen3 switch channels (Plus 1, Plus 1PM, Plus 2PM, Pro 4PM, 1 Gen3 ...)",
+  "vars": {
+    "channel": {"type": "integer", "default": 0, "minimum": 0, "maximum": 3, "description": "Switch channel (switch:N); 0 on single-channel devices"}
+  },
+  "settings": {
+    "format": "json",
+    "title": "Send to the device (RPC MQTT.SetConfig), then reboot it (Shelly.Reboot)",
+    "value": "{\"id\":1,\"method\":\"MQTT.SetConfig\",\"params\":{\"config\":{\"enable\":true,\"server\":\"{mqtt_host}:{mqtt_port}\",\"client_id\":\"{endpoint_id}\",\"user\":\"{endpoint_id}\",\"pass\":\"{key}\",\"ssl_ca\":\"ca.pem\",\"topic_prefix\":\"edge/ext/{endpoint_id}\",\"rpc_ntf\":true,\"status_ntf\":true,\"enable_control\":true}}}",
+    "notes": [
+      "Shelly Gen1 devices cannot connect: they have no MQTT over TLS.",
+      "If the connection fails with ssl_ca ca.pem, upload Amazon Root CA 1 with Shelly.PutUserCA and set ssl_ca to user_ca.pem."
+    ]
+  },
+  "mapping": {
+    "v": 1,
+    "online": {"topic": "{base}/online", "online": "true", "offline": "false"},
+    "on_connect": [{"topic": "{base}/command", "text": "status_update"}],
+    "resources": {
+      "switch{channel}": {
+        "name": "Switch {channel}",
+        "state_schema": {"type": "object", "properties": {
+          "on": {"type": "boolean"}, "power_w": {"type": "number"}, "energy_wh": {"type": "number"}, "temp_c": {"type": "number"}}},
+        "state": [
+          {"topic": "{base}/status/switch:{channel}",
+           "set": {"on": {"path": "$.output", "type": "boolean"}, "power_w": {"path": "$.apower", "type": "number"},
+                   "energy_wh": {"path": "$.aenergy.total", "type": "number"}, "temp_c": {"path": "$.temperature.tC", "type": "number"}}},
+          {"topic": "{base}/events/rpc", "match": {"$.method": "NotifyStatus"}, "root": "$.params['switch:{channel}']",
+           "set": {"on": {"path": "$.output", "type": "boolean"}, "power_w": {"path": "$.apower", "type": "number"},
+                   "energy_wh": {"path": "$.aenergy.total", "type": "number"}, "temp_c": {"path": "$.temperature.tC", "type": "number"}},
+           "merge": true}
+        ],
+        "events": {
+          "input": {"description": "A button or switch input of this channel",
+                    "topic": "{base}/events/rpc", "match": {"$.method": "NotifyEvent"},
+                    "each": "$.params.events[?(@.component=='input:{channel}')]",
+                    "payload": {"event": {"path": "$.event", "type": "string"}}, "ts": {"path": "$.ts", "unit": "s"},
+                    "payload_schema": {"type": "object", "properties": {"event": {"enum": [
+                      "single_push", "double_push", "triple_push", "long_push", "btn_down", "btn_up", "long_single_push", "single_long_push"]}},
+                      "required": ["event"]},
+                    "dedupe_window_s": 2}
+        },
+        "commands": {
+          "set": {"description": "Turn the switch on or off", "class": "undoable", "delivery": "desired_state",
+                  "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"], "additionalProperties": false},
+                  "publish": {"topic": "{base}/rpc", "json": {"id": "{seq}", "src": "{base}/ar", "method": "Switch.Set", "params": {"id": "{channel}", "on": "{args.on}"}}},
+                  "confirm_by": {"reply": {"topic": "{base}/ar/rpc", "match": {"$.id": "{seq}"}, "ok": "$.result", "error": "$.error.message"}},
+                  "timeout_s": 10},
+          "toggle": {"description": "Toggle the switch", "class": "undoable", "delivery": "online_only",
+                     "input_schema": {"type": "object", "additionalProperties": false},
+                     "publish": {"topic": "{base}/rpc", "json": {"id": "{seq}", "src": "{base}/ar", "method": "Switch.Toggle", "params": {"id": "{channel}"}}},
+                     "confirm_by": {"reply": {"topic": "{base}/ar/rpc", "match": {"$.id": "{seq}"}, "ok": "$.result", "error": "$.error.message"}},
+                     "timeout_s": 10}
+        }
+      }
+    }
+  }
+}

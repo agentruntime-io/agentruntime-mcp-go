@@ -1,0 +1,1376 @@
+[
+  {
+    "template": "shelly_gen2_switch",
+    "vars": {},
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch{channel}": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "description": "Turn the switch on or off",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            },
+            "toggle": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "online_only",
+              "description": "Toggle the switch",
+              "input_schema": {
+                "additionalProperties": false,
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Toggle",
+                  "params": {
+                    "id": "{channel}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "description": "A button or switch input of this channel",
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up",
+                      "long_single_push",
+                      "single_long_push"
+                    ]
+                  }
+                },
+                "required": [
+                  "event"
+                ],
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "energy_wh": {
+                  "path": "$.aenergy.total",
+                  "type": "number"
+                },
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                },
+                "temp_c": {
+                  "path": "$.temperature.tC",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "energy_wh": {
+                  "path": "$.aenergy.total",
+                  "type": "number"
+                },
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                },
+                "temp_c": {
+                  "path": "$.temperature.tC",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "energy_wh": {
+                "type": "number"
+              },
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              },
+              "temp_c": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    }
+  },
+  {
+    "template": "shelly_gen2_switch",
+    "vars": {
+      "channel": 1
+    },
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "switch{channel}": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "desired_state",
+              "description": "Turn the switch on or off",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Set",
+                  "params": {
+                    "id": "{channel}",
+                    "on": "{args.on}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            },
+            "toggle": {
+              "class": "undoable",
+              "confirm_by": {
+                "reply": {
+                  "error": "$.error.message",
+                  "match": {
+                    "$.id": "{seq}"
+                  },
+                  "ok": "$.result",
+                  "topic": "{base}/ar/rpc"
+                }
+              },
+              "delivery": "online_only",
+              "description": "Toggle the switch",
+              "input_schema": {
+                "additionalProperties": false,
+                "type": "object"
+              },
+              "publish": {
+                "json": {
+                  "id": "{seq}",
+                  "method": "Switch.Toggle",
+                  "params": {
+                    "id": "{channel}"
+                  },
+                  "src": "{base}/ar"
+                },
+                "topic": "{base}/rpc"
+              },
+              "timeout_s": 10
+            }
+          },
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "description": "A button or switch input of this channel",
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up",
+                      "long_single_push",
+                      "single_long_push"
+                    ]
+                  }
+                },
+                "required": [
+                  "event"
+                ],
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Switch {channel}",
+          "state": [
+            {
+              "set": {
+                "energy_wh": {
+                  "path": "$.aenergy.total",
+                  "type": "number"
+                },
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                },
+                "temp_c": {
+                  "path": "$.temperature.tC",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/status/switch:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['switch:{channel}']",
+              "set": {
+                "energy_wh": {
+                  "path": "$.aenergy.total",
+                  "type": "number"
+                },
+                "on": {
+                  "path": "$.output",
+                  "type": "boolean"
+                },
+                "power_w": {
+                  "path": "$.apower",
+                  "type": "number"
+                },
+                "temp_c": {
+                  "path": "$.temperature.tC",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "energy_wh": {
+                "type": "number"
+              },
+              "on": {
+                "type": "boolean"
+              },
+              "power_w": {
+                "type": "number"
+              },
+              "temp_c": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 1
+      }
+    }
+  },
+  {
+    "template": "shelly_gen2_input",
+    "vars": {},
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "input{channel}": {
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "description": "A push of this input",
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up",
+                      "long_single_push",
+                      "single_long_push"
+                    ]
+                  }
+                },
+                "required": [
+                  "event"
+                ],
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Input {channel}",
+          "state": [
+            {
+              "set": {
+                "pressed": {
+                  "path": "$.state",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/status/input:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['input:{channel}']",
+              "set": {
+                "pressed": {
+                  "path": "$.state",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "pressed": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_input",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 0
+      }
+    }
+  },
+  {
+    "template": "shelly_gen2_input",
+    "vars": {
+      "channel": 3
+    },
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "status_update",
+          "topic": "{base}/command"
+        }
+      ],
+      "online": {
+        "offline": "false",
+        "online": "true",
+        "topic": "{base}/online"
+      },
+      "resources": {
+        "input{channel}": {
+          "events": {
+            "input": {
+              "dedupe_window_s": 2,
+              "description": "A push of this input",
+              "each": "$.params.events[?(@.component=='input:{channel}')]",
+              "match": {
+                "$.method": "NotifyEvent"
+              },
+              "payload": {
+                "event": {
+                  "path": "$.event",
+                  "type": "string"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "event": {
+                    "enum": [
+                      "single_push",
+                      "double_push",
+                      "triple_push",
+                      "long_push",
+                      "btn_down",
+                      "btn_up",
+                      "long_single_push",
+                      "single_long_push"
+                    ]
+                  }
+                },
+                "required": [
+                  "event"
+                ],
+                "type": "object"
+              },
+              "topic": "{base}/events/rpc",
+              "ts": {
+                "path": "$.ts",
+                "unit": "s"
+              }
+            }
+          },
+          "name": "Input {channel}",
+          "state": [
+            {
+              "set": {
+                "pressed": {
+                  "path": "$.state",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/status/input:{channel}"
+            },
+            {
+              "match": {
+                "$.method": "NotifyStatus"
+              },
+              "merge": true,
+              "root": "$.params['input:{channel}']",
+              "set": {
+                "pressed": {
+                  "path": "$.state",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/events/rpc"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "pressed": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "shelly_gen2_input",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "channel": 3
+      }
+    }
+  },
+  {
+    "template": "tasmota_switch",
+    "vars": {},
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "",
+          "topic": "{base}/cmnd/STATE"
+        }
+      ],
+      "online": {
+        "offline": "Offline",
+        "online": "Online",
+        "topic": "{base}/tele/LWT"
+      },
+      "resources": {
+        "relay{relay}": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "state": {
+                  "equals": "{args.on}",
+                  "field": "on"
+                }
+              },
+              "delivery": "desired_state",
+              "description": "Turn the relay on or off",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "text": "{args.on|ONOFF}",
+                "topic": "{base}/cmnd/{power}"
+              },
+              "timeout_s": 10
+            }
+          },
+          "name": "Relay {relay}",
+          "state": [
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "path": "$.{power}",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/stat/RESULT"
+            },
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "path": "$text",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/stat/{power}"
+            },
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "path": "$.{power}",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/tele/STATE"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "tasmota_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "power": "POWER",
+        "relay": 1,
+        "relays": 1
+      }
+    }
+  },
+  {
+    "template": "tasmota_switch",
+    "vars": {
+      "relay": 2,
+      "relays": 4
+    },
+    "mapping": {
+      "on_connect": [
+        {
+          "text": "",
+          "topic": "{base}/cmnd/STATE"
+        }
+      ],
+      "online": {
+        "offline": "Offline",
+        "online": "Online",
+        "topic": "{base}/tele/LWT"
+      },
+      "resources": {
+        "relay{relay}": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "state": {
+                  "equals": "{args.on}",
+                  "field": "on"
+                }
+              },
+              "delivery": "desired_state",
+              "description": "Turn the relay on or off",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "text": "{args.on|ONOFF}",
+                "topic": "{base}/cmnd/{power}"
+              },
+              "timeout_s": 10
+            }
+          },
+          "name": "Relay {relay}",
+          "state": [
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "path": "$.{power}",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/stat/RESULT"
+            },
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "path": "$text",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/stat/{power}"
+            },
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "path": "$.{power}",
+                  "type": "boolean"
+                }
+              },
+              "topic": "{base}/tele/STATE"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "tasmota_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "power": "POWER2",
+        "relay": 2,
+        "relays": 4
+      }
+    }
+  },
+  {
+    "template": "tasmota_sensor",
+    "vars": {},
+    "mapping": {
+      "online": {
+        "offline": "Offline",
+        "online": "Online",
+        "topic": "{base}/tele/LWT"
+      },
+      "resources": {
+        "sensor": {
+          "name": "{sensor}",
+          "state": [
+            {
+              "merge": true,
+              "root": "$['{sensor}']",
+              "set": {
+                "temp_c": {
+                  "path": "$['Temperature']",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/tele/SENSOR"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "temp_c": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "tasmota_sensor",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "fields": [
+          {
+            "key": "Temperature",
+            "name": "temp_c",
+            "type": "number"
+          }
+        ],
+        "reading_event": false,
+        "sensor": "DS18B20"
+      }
+    }
+  },
+  {
+    "template": "tasmota_sensor",
+    "vars": {
+      "fields": [
+        {
+          "key": "Temperature",
+          "name": "temp_c"
+        },
+        {
+          "key": "Humidity",
+          "name": "humidity"
+        }
+      ],
+      "reading_event": true,
+      "sensor": "AM2301"
+    },
+    "mapping": {
+      "online": {
+        "offline": "Offline",
+        "online": "Online",
+        "topic": "{base}/tele/LWT"
+      },
+      "resources": {
+        "sensor": {
+          "events": {
+            "reading": {
+              "dedupe_window_s": 0,
+              "description": "One sensor report",
+              "payload": {
+                "humidity": {
+                  "path": "$['Humidity']",
+                  "type": "number"
+                },
+                "temp_c": {
+                  "path": "$['Temperature']",
+                  "type": "number"
+                }
+              },
+              "payload_schema": {
+                "properties": {
+                  "humidity": {
+                    "type": "number"
+                  },
+                  "temp_c": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "root": "$['{sensor}']",
+              "topic": "{base}/tele/SENSOR"
+            }
+          },
+          "name": "{sensor}",
+          "state": [
+            {
+              "merge": true,
+              "root": "$['{sensor}']",
+              "set": {
+                "humidity": {
+                  "path": "$['Humidity']",
+                  "type": "number"
+                },
+                "temp_c": {
+                  "path": "$['Temperature']",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/tele/SENSOR"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "humidity": {
+                "type": "number"
+              },
+              "temp_c": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "tasmota_sensor",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "fields": [
+          {
+            "key": "Temperature",
+            "name": "temp_c",
+            "type": "number"
+          },
+          {
+            "key": "Humidity",
+            "name": "humidity",
+            "type": "number"
+          }
+        ],
+        "reading_event": true,
+        "sensor": "AM2301"
+      }
+    }
+  },
+  {
+    "template": "generic_switch",
+    "vars": {},
+    "mapping": {
+      "resources": {
+        "switch": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "state": {
+                  "equals": "{args.on}",
+                  "field": "on"
+                }
+              },
+              "delivery": "desired_state",
+              "description": "Turn the switch on or off",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "text": {
+                  "$map": "{args.on}",
+                  "cases": {
+                    "false": "{off_payload}",
+                    "true": "{on_payload}"
+                  }
+                },
+                "topic": "{base}/{command_topic}"
+              },
+              "timeout_s": 10
+            }
+          },
+          "name": "Switch",
+          "state": [
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "map": {
+                    "{off_payload}": false,
+                    "{on_payload}": true
+                  },
+                  "path": "{state_path}",
+                  "type": "enum"
+                }
+              },
+              "topic": "{base}/{state_topic}"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "generic_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "command_topic": "cmnd/power",
+        "off_payload": "OFF",
+        "on_payload": "ON",
+        "state_path": "$text",
+        "state_topic": "stat/power"
+      }
+    }
+  },
+  {
+    "template": "generic_switch",
+    "vars": {
+      "command_topic": "relay/0/command",
+      "off_payload": "0",
+      "on_payload": "1",
+      "state_path": "$.state",
+      "state_topic": "relay/0"
+    },
+    "mapping": {
+      "resources": {
+        "switch": {
+          "commands": {
+            "set": {
+              "class": "undoable",
+              "confirm_by": {
+                "state": {
+                  "equals": "{args.on}",
+                  "field": "on"
+                }
+              },
+              "delivery": "desired_state",
+              "description": "Turn the switch on or off",
+              "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "on"
+                ],
+                "type": "object"
+              },
+              "publish": {
+                "text": {
+                  "$map": "{args.on}",
+                  "cases": {
+                    "false": "{off_payload}",
+                    "true": "{on_payload}"
+                  }
+                },
+                "topic": "{base}/{command_topic}"
+              },
+              "timeout_s": 10
+            }
+          },
+          "name": "Switch",
+          "state": [
+            {
+              "merge": true,
+              "set": {
+                "on": {
+                  "map": {
+                    "{off_payload}": false,
+                    "{on_payload}": true
+                  },
+                  "path": "{state_path}",
+                  "type": "enum"
+                }
+              },
+              "topic": "{base}/{state_topic}"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "on": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "generic_switch",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "command_topic": "relay/0/command",
+        "off_payload": "0",
+        "on_payload": "1",
+        "state_path": "$.state",
+        "state_topic": "relay/0"
+      }
+    }
+  },
+  {
+    "template": "generic_sensor",
+    "vars": {},
+    "mapping": {
+      "resources": {
+        "sensor": {
+          "name": "Sensor",
+          "state": [
+            {
+              "merge": true,
+              "set": {
+                "value": {
+                  "path": "$.value",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/{topic}"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "value": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "generic_sensor",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "fields": [
+          {
+            "name": "value",
+            "path": "$.value",
+            "type": "number"
+          }
+        ],
+        "topic": "tele/sensor"
+      }
+    }
+  },
+  {
+    "template": "generic_sensor",
+    "vars": {
+      "fields": [
+        {
+          "name": "temp_c",
+          "path": "$.temperature"
+        },
+        {
+          "name": "door",
+          "path": "$.contact",
+          "type": "boolean"
+        }
+      ],
+      "topic": "sensors/+/data"
+    },
+    "mapping": {
+      "resources": {
+        "sensor": {
+          "name": "Sensor",
+          "state": [
+            {
+              "merge": true,
+              "set": {
+                "door": {
+                  "path": "$.contact",
+                  "type": "boolean"
+                },
+                "temp_c": {
+                  "path": "$.temperature",
+                  "type": "number"
+                }
+              },
+              "topic": "{base}/{topic}"
+            }
+          ],
+          "state_schema": {
+            "properties": {
+              "door": {
+                "type": "boolean"
+              },
+              "temp_c": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        }
+      },
+      "template": "generic_sensor",
+      "template_version": 1,
+      "v": 1,
+      "vars": {
+        "fields": [
+          {
+            "name": "temp_c",
+            "path": "$.temperature",
+            "type": "number"
+          },
+          {
+            "name": "door",
+            "path": "$.contact",
+            "type": "boolean"
+          }
+        ],
+        "topic": "sensors/+/data"
+      }
+    }
+  },
+  {
+    "template": "shelly_gen2_switch",
+    "vars": {
+      "channel": 9
+    },
+    "errors": [
+      {
+        "path": "vars.channel",
+        "message": "at most 3"
+      }
+    ]
+  },
+  {
+    "template": "shelly_gen2_switch",
+    "vars": {
+      "channel": "one"
+    },
+    "errors": [
+      {
+        "path": "vars.channel",
+        "message": "must be a whole number"
+      }
+    ]
+  },
+  {
+    "template": "shelly_gen2_switch",
+    "vars": {
+      "colour": "red"
+    },
+    "errors": [
+      {
+        "path": "vars.colour",
+        "message": "unknown var"
+      }
+    ]
+  },
+  {
+    "template": "tasmota_sensor",
+    "vars": {
+      "sensor": "DS18B20']"
+    },
+    "errors": [
+      {
+        "path": "vars.sensor",
+        "message": "must match ^[A-Za-z0-9_-]{1,32}$"
+      }
+    ]
+  },
+  {
+    "template": "tasmota_sensor",
+    "vars": {
+      "fields": [
+        {
+          "key": "A",
+          "name": "t"
+        },
+        {
+          "key": "B",
+          "name": "t"
+        }
+      ]
+    },
+    "errors": [
+      {
+        "path": "vars.fields",
+        "message": "[1].name \"t\" is used twice"
+      }
+    ]
+  },
+  {
+    "template": "tasmota_sensor",
+    "vars": {
+      "fields": []
+    },
+    "errors": [
+      {
+        "path": "vars.fields",
+        "message": "must have 1 to 16 items"
+      }
+    ]
+  },
+  {
+    "template": "generic_switch",
+    "vars": {
+      "command_topic": "cmnd/+"
+    },
+    "errors": [
+      {
+        "path": "vars.command_topic",
+        "message": "must match ^[^/#+\\s][^#+\\s]{0,127}$"
+      }
+    ]
+  },
+  {
+    "template": "generic_sensor",
+    "vars": {
+      "fields": [
+        {
+          "name": "x",
+          "path": "$..x"
+        }
+      ]
+    },
+    "errors": [
+      {
+        "path": "resources.sensor.state[0].set.x.path",
+        "message": "path \"$..x\": recursive descent (..) is not supported"
+      }
+    ]
+  }
+]

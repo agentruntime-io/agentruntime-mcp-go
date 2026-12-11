@@ -1,0 +1,44 @@
+{
+  "name": "tasmota_sensor",
+  "version": 1,
+  "title": "Tasmota sensor",
+  "for": "Tasmota sensors reported in tele/SENSOR (DS18B20, AM2301, BME280, SHT3X ...)",
+  "vars": {
+    "sensor": {"type": "string", "default": "DS18B20", "pattern": "^[A-Za-z0-9_-]{1,32}$", "description": "The sensor's name in tele/SENSOR (DS18B20, DS18B20-1, AM2301, BME280 ...)"},
+    "fields": {"type": "array", "max_items": 16, "description": "The readings to keep",
+               "default": [{"name": "temp_c", "key": "Temperature", "type": "number"}],
+               "items": {
+                 "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$", "description": "Our state field"},
+                 "key": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,40}$", "description": "The reading's key under the sensor (Temperature, Humidity ...)"},
+                 "type": {"type": "string", "enum": ["number", "integer", "string", "boolean"], "default": "number"}}},
+    "reading_event": {"type": "boolean", "default": false, "description": "Also send each report as a reading event"}
+  },
+  "settings": {
+    "format": "text",
+    "title": "Type into the Tasmota console",
+    "value": "Backlog MqttHost {mqtt_host}; MqttPort {mqtt_port}; MqttUser {endpoint_id}; MqttPassword {key}; MqttClient {endpoint_id}; FullTopic edge/ext/{endpoint_id}/%prefix%/; SetOption103 1; SetOption132 0",
+    "notes": [
+      "Readings arrive every TelePeriod seconds (default 300); TelePeriod 60 reports every minute."
+    ]
+  },
+  "mapping": {
+    "v": 1,
+    "online": {"topic": "{base}/tele/LWT", "online": "Online", "offline": "Offline"},
+    "resources": {
+      "sensor": {
+        "name": "{sensor}",
+        "state_schema": {"type": "object", "properties": {"$for": "fields", "key": "{item.name}", "value": {"type": "{item.type}"}}},
+        "state": [
+          {"topic": "{base}/tele/SENSOR", "root": "$['{sensor}']",
+           "set": {"$for": "fields", "key": "{item.name}", "value": {"path": "$['{item.key}']", "type": "{item.type}"}}, "merge": true}
+        ],
+        "events": {"$if": "reading_event",
+          "then": {"reading": {"description": "One sensor report",
+                               "topic": "{base}/tele/SENSOR", "root": "$['{sensor}']",
+                               "payload": {"$for": "fields", "key": "{item.name}", "value": {"path": "$['{item.key}']", "type": "{item.type}"}},
+                               "payload_schema": {"type": "object", "properties": {"$for": "fields", "key": "{item.name}", "value": {"type": "{item.type}"}}},
+                               "dedupe_window_s": 0}}}
+      }
+    }
+  }
+}
