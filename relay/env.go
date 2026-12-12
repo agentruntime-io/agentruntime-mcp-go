@@ -53,10 +53,11 @@ type RouterEnv struct {
 }
 
 // UserJWTFromEnv reads the settings for verifying an IDE user's platform access token on harness connect:
-// RELAY_USER_JWT_ISSUER (the Keycloak realm URL), RELAY_USER_JWT_AUDIENCE (e.g. https://mcp.agentruntime.io,
-// the audience of the platform's access tokens) and RELAY_USER_JWT_JWKS_URL (<issuer>/protocol/openid-connect/certs).
+// RELAY_USER_JWT_ISSUER (the sign-in issuer, e.g. https://id.agentruntime.io/d/ar-users), RELAY_USER_JWT_AUDIENCE
+// (e.g. https://mcp.agentruntime.io, the audience of the platform's access tokens) and, optionally,
+// RELAY_USER_JWT_JWKS_URL. When the JWKS URL is empty the key set comes from the issuer's OIDC discovery document.
 // They are separate from the MCP OAuth settings on purpose: setting those would also turn on OAuth for every
-// adapter route. All three are needed; with fewer, ok is false and harness connect takes the relay token only.
+// adapter route. The issuer and audience are needed; without them, ok is false and harness connect takes the relay token only.
 func UserJWTFromEnv() (issuer, audience, jwksURL string, ok bool) {
 	issuer = trimURL(os.Getenv("RELAY_USER_JWT_ISSUER"))
 	audience = strings.TrimSpace(os.Getenv("RELAY_USER_JWT_AUDIENCE"))
@@ -64,8 +65,8 @@ func UserJWTFromEnv() (issuer, audience, jwksURL string, ok bool) {
 	if issuer == "" && audience == "" && jwksURL == "" {
 		return "", "", "", false
 	}
-	if issuer == "" || audience == "" || jwksURL == "" {
-		log.Printf("relay: RELAY_USER_JWT_ISSUER, RELAY_USER_JWT_AUDIENCE and RELAY_USER_JWT_JWKS_URL must all be set; user-token auth on harness connect is off")
+	if issuer == "" || audience == "" {
+		log.Printf("relay: RELAY_USER_JWT_ISSUER and RELAY_USER_JWT_AUDIENCE must both be set; user-token auth on harness connect is off")
 		return "", "", "", false
 	}
 	return issuer, audience, jwksURL, true

@@ -200,3 +200,81 @@ func TestNewRelayUserVerifier_nilWithoutAVerifier(t *testing.T) {
 		t.Fatalf("an unconfigured verifier must give a nil interface, got %#v", v)
 	}
 }
+
+func TestRelayUserVerifier_readsNamespacedClaims(t *testing.T) {
+	f := newJWKSFixture(t)
+	v := f.verifier()
+	v.namespace = "agentruntime.io"
+
+	token := signRS256(t, f.key, testKid, jwt.MapClaims{
+		"iss":                            testIssuer,
+		"aud":                            testAudience,
+		"sub":                            "authd-sub",
+		"exp":                            time.Now().Add(5 * time.Minute).Unix(),
+		"agentruntime.io/user_id":        "u-bob",
+		"agentruntime.io/tenant_ids":     []any{"t1", "t2"},
+		"agentruntime.io/default_tenant": "t2",
+	})
+	id, err := v.VerifyUserToken(context.Background(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.UserID != "u-bob" || len(id.TenantIDs) != 2 || id.TenantIDs[0] != "t1" || id.TenantIDs[1] != "t2" {
+		t.Fatalf("identity = %+v (default tenant already listed must not repeat)", id)
+	}
+
+	// A different namespace is not read, and bare names still work as the fallback.
+	v.namespace = "example.test"
+	if _, err := v.VerifyUserToken(context.Background(), token); err == nil {
+		t.Fatal("claims under another namespace must not be read")
+	}
+	v.namespace = "agentruntime.io"
+	id, err = v.VerifyUserToken(context.Background(), signRS256(t, f.key, testKid, platformClaims(nil)))
+	if err != nil || id.UserID != "u-alice" {
+		t.Fatalf("bare claims fallback: %+v %v", id, err)
+	}
+}
+
+func TestClaimsNamespaceFromEnv(t *testing.T) {
+	t.Setenv("CLAIMS_NAMESPACE", "")
+	if got := ClaimsNamespaceFromEnv(); got != "agentruntime.io" {
+		t.Fatalf("default = %q", got)
+	}
+	t.Setenv("CLAIMS_NAMESPACE", " example.test/ ")
+	if got := ClaimsNamespaceFromEnv(); got != "example.test" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// discoveryFixture serves an issuer's discovery document pointing at a JWKS fixture.
+func TestJWTVerifier_findsJWKSThroughDiscovery(t *testing.T) {
+	f := newJWKSFixture(t)
+	var docIssuer string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/d/ar-users/.well-known/openid-configuration" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": docIssuer, "jwks_uri": f.url})
+	}))
+	t.Cleanup(srv.Close)
+	issuer := srv.URL + "/d/ar-users"
+
+	docIssuer = issuer
+	v := newJWTVerifier(issuer, testAudience, "")
+	if v == nil {
+		t.Fatal("a verifier without a JWKS URL must be built (discovery finds it)")
+	}
+	claims := platformClaims(func(c jwt.MapClaims) { c["iss"] = issuer })
+	if _, err := v.Verify(context.Background(), signRS256(t, f.key, testKid, claims)); err != nil {
+		t.Fatalf("verify through discovery: %v", err)
+	}
+
+	// A discovery document that names another issuer is refused.
+	docIssuer = "https://evil.example.test"
+	v = newJWTVerifier(issuer, testAudience, "")
+	if _, err := v.Verify(context.Background(), signRS256(t, f.key, testKid, claims)); err == nil {
+		t.Fatal("discovery document with a different issuer must be refused")
+	}
+}
