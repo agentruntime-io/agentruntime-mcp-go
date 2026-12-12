@@ -53,14 +53,14 @@ func TestEdgeOTAHelloDeviceAndOfferOnConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"1.4.0","capabilities":`+testCaps+`,
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"1.4.0","capabilities":`+testCaps+`,
  "device":{"hardware_id":"aa:bb","lib":"edge-arduino/0.5.0","features":["ota"],"ota":{"product":"pump-ctl","target":"esp32","key_ids":["k_0123456789abcdef"],"security_version":3,"slot_bytes":1310720}},
  "ota":{"id":"rt_0","result":"booted"}}`)
 	if w := readFrame(t, ws); w["type"] != "welcome" {
 		t.Fatalf("welcome: %v", w)
 	}
 	f := readFrame(t, ws)
-	if f["type"] != "ota" || f["v"] != float64(1) || f["id"] != "rt_1" || f["url"] != "/v1/edge/firmware/rt_1" || f["ttl_ms"] != float64(600000) {
+	if f["type"] != "ota" || f["v"] != float64(2) || f["id"] != "rt_1" || f["url"] != "/v1/edge/firmware/rt_1" || f["ttl_ms"] != float64(600000) {
 		t.Fatalf("offer frame: %v", f)
 	}
 	an, _ := b.snap()
@@ -77,7 +77,7 @@ func TestEdgeOTAOfferNotSentWithRekey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"hello","fw":"1","capabilities":`+testCaps+`,"device":{"features":["rekey","ota"]}}`)
+	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"1","capabilities":`+testCaps+`,"device":{"features":["rekey","ota"]}}`)
 	if w := readFrame(t, ws); w["type"] != "welcome" {
 		t.Fatalf("welcome: %v", w)
 	}
@@ -98,7 +98,7 @@ func TestEdgeOTAHelloRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sendJSON(t, ws, `{"v":1,"type":"hello","fw":"1","capabilities":`+testCaps+`,`+extra+`}`)
+		sendJSON(t, ws, `{"v":2,"type":"hello","fw":"1","capabilities":`+testCaps+`,`+extra+`}`)
 		expectError(t, ws, "invalid_hello")
 		_ = ws.Close()
 	}
@@ -108,22 +108,22 @@ func TestEdgeOTAStatusFrames(t *testing.T) {
 	b := &otaBackend{fakeEdgeBackend: newFakeEdgeBackend(), cancelID: "rt_9"}
 	_, ts := newEdgeServer(t, b)
 	ws, _ := connectReady(t, ts)
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1","status":"downloading","pct":40}`)
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1","status":"failed","error":"hash_mismatch"}`)
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1","status":"deferred","retry_after_s":120}`)
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1","status":"downloading","pct":40}`)
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1","status":"failed","error":"hash_mismatch"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1","status":"deferred","retry_after_s":120}`)
 	edgeWaitFor(t, "statuses", func() bool { _, st := b.snap(); return len(st) == 3 })
 	_, st := b.snap()
 	if st[0].Pct == nil || *st[0].Pct != 40 || st[1].Error != "hash_mismatch" || st[2].RetryAfterS == nil || *st[2].RetryAfterS != 120 {
 		t.Fatalf("statuses: %+v", st)
 	}
 	// Invalid frames are refused with an error frame.
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1"}`)
 	expectError(t, ws, "invalid_ota_status")
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1","status":"failed","error":"`+strings.Repeat("e", 65)+`"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1","status":"failed","error":"`+strings.Repeat("e", 65)+`"}`)
 	expectError(t, ws, "invalid_ota_status")
 	// The backend says the update was cancelled: the relay sends ota_cancel.
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_9","status":"downloading","pct":10}`)
-	if f := readFrame(t, ws); f["type"] != "ota_cancel" || f["id"] != "rt_9" || f["v"] != float64(1) {
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_9","status":"downloading","pct":10}`)
+	if f := readFrame(t, ws); f["type"] != "ota_cancel" || f["id"] != "rt_9" || f["v"] != float64(2) {
 		t.Fatalf("cancel: %v", f)
 	}
 }
@@ -131,7 +131,7 @@ func TestEdgeOTAStatusFrames(t *testing.T) {
 func TestEdgeOTAStatusWithoutOTABackend(t *testing.T) {
 	_, ts := newEdgeServer(t, newFakeEdgeBackend())
 	ws, _ := connectReady(t, ts)
-	sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1","status":"accepted"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1","status":"accepted"}`)
 	expectError(t, ws, "unsupported")
 }
 
@@ -140,9 +140,9 @@ func TestEdgeOTAStatusRateLimit(t *testing.T) {
 	_, ts := newEdgeServer(t, b)
 	ws, _ := connectReady(t, ts)
 	for i := 0; i < 30; i++ {
-		sendJSON(t, ws, `{"v":1,"type":"ota_status","id":"rt_1","status":"downloading","pct":1}`)
+		sendJSON(t, ws, `{"v":2,"type":"ota_status","id":"rt_1","status":"downloading","pct":1}`)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"ping","id":"p"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ping","id":"p"}`)
 	if f := readFrame(t, ws); f["type"] != "pong" {
 		t.Fatalf("pong: %v", f)
 	}

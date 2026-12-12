@@ -1,0 +1,43 @@
+{
+  "name": "shelly_gen2_input",
+  "version": 1,
+  "title": "Shelly Gen2/Gen3 input",
+  "for": "Shelly Plus i4 and other Gen2/Gen3 inputs",
+  "vars": {
+    "channel": {"type": "integer", "default": 0, "minimum": 0, "maximum": 3, "description": "Input (input:N)"}
+  },
+  "settings": {
+    "format": "json",
+    "title": "Send to the device (RPC MQTT.SetConfig), then reboot it (Shelly.Reboot)",
+    "value": "{\"id\":1,\"method\":\"MQTT.SetConfig\",\"params\":{\"config\":{\"enable\":true,\"server\":\"{mqtt_host}:{mqtt_port}\",\"client_id\":\"{endpoint_id}\",\"user\":\"{endpoint_id}\",\"pass\":\"{key}\",\"ssl_ca\":\"ca.pem\",\"topic_prefix\":\"edge/ext/{endpoint_id}\",\"rpc_ntf\":true,\"status_ntf\":true,\"enable_control\":true}}}",
+    "notes": [
+      "pressed is reported for inputs in switch mode; inputs in button mode send events only."
+    ]
+  },
+  "mapping": {
+    "v": 1,
+    "online": {"topic": "{base}/online", "online": "true", "offline": "false"},
+    "on_connect": [{"topic": "{base}/command", "text": "status_update"}],
+    "resources": {
+      "input{channel}": {
+        "name": "Input {channel}",
+        "state_schema": {"type": "object", "properties": {"pressed": {"type": "boolean"}}},
+        "state": [
+          {"topic": "{base}/status/input:{channel}", "set": {"pressed": {"path": "$.state", "type": "boolean"}}},
+          {"topic": "{base}/events/rpc", "match": {"$.method": "NotifyStatus"}, "root": "$.params['input:{channel}']",
+           "set": {"pressed": {"path": "$.state", "type": "boolean"}}, "merge": true}
+        ],
+        "events": {
+          "input": {"description": "A push of this input",
+                    "topic": "{base}/events/rpc", "match": {"$.method": "NotifyEvent"},
+                    "each": "$.params.events[?(@.component=='input:{channel}')]",
+                    "payload": {"event": {"path": "$.event", "type": "string"}}, "ts": {"path": "$.ts", "unit": "s"},
+                    "payload_schema": {"type": "object", "properties": {"event": {"enum": [
+                      "single_push", "double_push", "triple_push", "long_push", "btn_down", "btn_up", "long_single_push", "single_long_push"]}},
+                      "required": ["event"]},
+                    "dedupe_window_s": 2}
+        }
+      }
+    }
+  }
+}

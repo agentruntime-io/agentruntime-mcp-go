@@ -1,7 +1,8 @@
 package relay
 
 // Edge, Phase 2 (monorepo docs/architecture/EDGE_PHASE2_SPEC.md sections 3, 4, 7 and 9): devices keep one outbound
-// WebSocket to the relay, authenticated with their own endpoint key, and speak version 1 of the Edge frames. This
+// WebSocket to the relay, authenticated with their own endpoint key, and speak version 2 of the Edge frames
+// (EDGE_RELIABILITY_SPEC.md section 2; edge_reliability.go has the outbox, report, recheck and health parts). This
 // file holds the router-facing API (EdgeBackend, the command call, the close route) and the endpoint connection
 // table; edge_conn.go runs one device socket.
 //
@@ -17,6 +18,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +41,9 @@ const (
 	// EdgeMaxDesiredBodyBytes caps the body of the desired route.
 	EdgeMaxDesiredBodyBytes = 128 * 1024
 
-	EdgeProtocolVersion = 1
+	// EdgeProtocolVersion is the frame version (monorepo docs/architecture/EDGE_RELIABILITY_SPEC.md section 2). The
+	// relay takes only v 2: a v 1 hello gets error unsupported_version and a close (section 13).
+	EdgeProtocolVersion = 2
 	// EdgeMaxFrameBytes caps every frame in both directions (spec section 9, D4).
 	EdgeMaxFrameBytes = 64 * 1024
 	// EdgeMaxJSONDepth caps the nesting of a frame's JSON (spec section 9).
@@ -94,6 +98,18 @@ const (
 	EdgeCloseRotated        = "rotated"
 	EdgeCloseReplaced       = "replaced"
 	EdgeCloseServerShutdown = "server_shutdown"
+	// EdgeCloseReconfigured: an adapted endpoint's mapping was saved (reliability spec 14.4); the device reconnects
+	// and the relay builds its hello from the new mapping. Control sends it on the close route ("Reconnect now").
+	EdgeCloseReconfigured = "reconfigured"
+)
+
+// Endpoint protocols (EdgeIdentity.Protocol, reliability spec 14.2). An empty protocol is native.
+const (
+	// EdgeProtocolNative: the device runs an AgentRuntime library and speaks the frames itself.
+	EdgeProtocolNative = "native"
+	// EdgeProtocolAdapted: a third-party MQTT device (Shelly, Tasmota, generic). The relay's adapter (package
+	// relay/edgeadapt) speaks for it from the mapping in EdgeIdentity.Adapter; it connects over MQTT only.
+	EdgeProtocolAdapted = "adapted"
 )
 
 // Resource types (Phase 1).
@@ -140,7 +156,15 @@ type EdgeIdentity struct {
 	// stopped working; the relay drops every cached answer for the endpoint.
 	KeySlot  string `json:"key_slot,omitempty"`
 	Promoted bool   `json:"promoted,omitempty"`
+	// Protocol is native (or empty) or adapted (reliability spec 14.2). Adapter is the endpoint's rendered mapping
+	// (edge_endpoints.adapter, at most 32 KB), present exactly when Protocol is adapted. An adapted endpoint
+	// connects over MQTT only, with the endpoint id as the CONNECT username and topics under edge/ext/{id}/.
+	Protocol string          `json:"protocol,omitempty"`
+	Adapter  json.RawMessage `json:"adapter,omitempty"`
 }
+
+// Adapted reports whether the endpoint is a third-party device served by the relay's adapter.
+func (id EdgeIdentity) Adapted() bool { return id.Protocol == EdgeProtocolAdapted }
 
 // EdgeResource is one of an endpoint's resources with its accepted capabilities only.
 type EdgeResource struct {
@@ -191,25 +215,38 @@ type EdgeAnnouncement struct {
 // from them, and uses them to check later frames and to route commands and MCP calls. Pending maps a resource key
 // to the command names waiting for approval.
 //
-// The welcome frame also carries "limits": {"mcp_frame_bytes": N}, the largest mcp_request or mcp_response frame
-// on this connection. The relay works N out itself (EdgeMCPFrameBytes, what the client said in hello, whether an
+// The welcome frame also carries "limits": {"mcp_frame_bytes": N, …the record buckets}; N is the largest
+// mcp_request or mcp_response frame on this connection. The relay works N out itself (EdgeMCPFrameBytes, what the client said in hello, whether an
 // mcp_server resource is accepted); a limits field in an EdgeWelcome body is ignored.
 //
 // Phase 3: Desired maps a resource key to its desired state; after the welcome frame the relay sends one desired
-// frame per accepted resource in it ({"v":1,"type":"desired","resource":<key>,"state":{...}}), separate frames so
-// the welcome stays small for boards with a small receive buffer. Recheck lists command ids whose outcome the
-// platform never learned (decision D3); they go in the welcome frame's "recheck", and the device answers an ack for
-// each id it still remembers. Such an ack, and any ack nobody waits for, is handed to the backend's CommandOutcome
-// when it implements EdgeOutcomeBackend.
+// frame per accepted resource in it ({"v":2,"type":"desired","resource":<key>,"state":{...}}), separate frames so
+// the welcome stays small for boards with a small receive buffer.
 //
 // Phase 4 (D9): Queued is how many queued commands the router will deliver now that the endpoint is online; it goes
 // in the welcome frame's "queued", so a sleepy device knows how many commands to wait for before it sleeps.
+//
+// Reliability (EDGE_RELIABILITY_SPEC.md sections 2.2, 4.5 and 8.1), announce answers only: Epoch is the session's
+// epoch, which the relay keeps on the connection, sends in welcome and in every command frame, and passes on every
+// backend call about the session. Generation is the device generation the device must store. Recheck is the first
+// recheck batch (at most 32 items, oldest first) and RecheckMore says more wait; the relay asks RecheckNext for the
+// rest. JournalAck lists the seqs of journal-tracked commands whose final outcome control has committed. A pushed
+// welcome keeps the connection's epoch and generation, and ignores Recheck, RecheckMore and JournalAck.
+//
+// Unavailable maps a resource key to the commands that cannot be used now, each with its reason (for example
+// {"motor": {"dispense": "journal_required"}}, section 3.3). It goes in the welcome frame as it is, pushed welcomes
+// included.
 type EdgeWelcome struct {
-	Resources []EdgeResource             `json:"resources"`
-	Queued    int                        `json:"queued,omitempty"`
-	Pending   map[string][]string        `json:"pending,omitempty"`
-	Desired   map[string]json.RawMessage `json:"desired,omitempty"`
-	Recheck   []string                   `json:"recheck,omitempty"`
+	Resources   []EdgeResource               `json:"resources"`
+	Queued      int                          `json:"queued,omitempty"`
+	Pending     map[string][]string          `json:"pending,omitempty"`
+	Desired     map[string]json.RawMessage   `json:"desired,omitempty"`
+	Epoch       int64                        `json:"epoch,omitempty"`
+	Generation  int64                        `json:"generation,omitempty"`
+	Recheck     []EdgeRecheck                `json:"recheck,omitempty"`
+	RecheckMore bool                         `json:"recheck_more,omitempty"`
+	JournalAck  []int64                      `json:"journal_ack,omitempty"`
+	Unavailable map[string]map[string]string `json:"unavailable,omitempty"`
 	// Rekey (Phase 5 part D, announce answers only) is a new key the relay sends in a rekey frame right after the
 	// welcome. Ignored in a pushed welcome.
 	Rekey *EdgeRekey `json:"rekey,omitempty"`
@@ -219,18 +256,85 @@ type EdgeWelcome struct {
 	OTA json.RawMessage `json:"ota,omitempty"`
 }
 
-// EdgeOutcomeBackend is an optional EdgeBackend extension (Phase 3, D3). CommandOutcome gets an ack that no
-// SendEdgeCommand call waits for: the answer to a command listed in welcome.recheck, or one that arrived after its
-// wait ended (the caller was answered unknown). Rechecked says whether the id was in the connection's last
-// welcome.recheck. The backend must only resolve a command of this endpoint whose recorded outcome is unknown: the
-// device can send an ack for any id.
-type EdgeOutcomeBackend interface {
-	CommandOutcome(ctx context.Context, ep EdgeEndpoint, res EdgeCommandResult, rechecked bool) error
+// EdgeRecheck is one recheck item (section 4.5): a command whose outcome the platform does not know. Generation and
+// Boot are the device's values when the command was dispatched; Tracking is "journal" or "volatile".
+type EdgeRecheck struct {
+	ID         string `json:"id"`
+	Seq        int64  `json:"seq"`
+	Generation int64  `json:"generation"`
+	Boot       int64  `json:"boot"`
+	Tracking   string `json:"tracking"`
 }
 
-// EdgeLimits is the welcome frame's limits object; a client's hello may carry one too, saying the most it takes.
+// EdgeRecheckFrame is what the relay tells RecheckNext about the last recheck frame it sent on a session: the ids
+// it carried, the ids the device answered with an outcome, and whether the frame's attempt completed (the device
+// answered at least one of its items, or the session stayed up 60 s after it was sent).
+type EdgeRecheckFrame struct {
+	Items     []string `json:"items"`
+	Answered  []string `json:"answered"`
+	Completed bool     `json:"completed"`
+}
+
+// Command reports (section 10.1, the outcome route's report values) the relay itself sends with CommandReport.
+const (
+	EdgeReportReceived           = "received"
+	EdgeReportExecuting          = "executing"
+	EdgeReportDone               = "done"
+	EdgeReportFailed             = "failed"
+	EdgeReportRefused            = "refused"
+	EdgeReportRecheckNotExecuted = "recheck_not_executed"
+	EdgeReportRecheckForgotten   = "recheck_forgotten"
+	EdgeReportRecheckInterrupted = "recheck_interrupted"
+	EdgeReportRecheckExecuting   = "recheck_executing"
+	// EdgeReportNoAnswer (+ UnknownReason) ends a sent command unknown. The relay sends it itself only for adapted
+	// devices (EdgeSessionHandle.CommandUnknown) when nobody waits for the command; a waited command's unknown is
+	// the router's to report, as for every other result.
+	EdgeReportNoAnswer = "no_answer"
+)
+
+// EdgeCommandReport is one report about a command that the relay makes itself: a stage, a device refusal, a recheck
+// outcome, or an ack nobody waits for (a late ack, or one sent on a later connection). Seq is the attempt's seq when
+// the relay knows it (it sent the command on this connection, or the device's outcome frame named it), else 0:
+// control then reads the report as one about the command's latest attempt. Recorded is the device's recorded flag,
+// nil when the frame had none. Resolved is set for an outcome answered from a resolver verdict (section 4.6).
+type EdgeCommandReport struct {
+	ID            string          `json:"id"`
+	Seq           int64           `json:"seq,omitempty"`
+	Report        string          `json:"report"`
+	Result        json.RawMessage `json:"result,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	Code          string          `json:"error_code,omitempty"`
+	UnknownReason string          `json:"unknown_reason,omitempty"`
+	Recorded      *bool           `json:"recorded,omitempty"`
+	Resolved      bool            `json:"resolved,omitempty"`
+}
+
+// EdgeReportAnswer is control's answer to a report. Retire is true when the report committed the final outcome of a
+// journal-tracked command: the relay then sends the device journal_ack with Seq (the report's own seq when Seq is 0).
+// RecheckAfter is control's recheck_after_s for a no_answer report (the router schedules SendEdgeRecheck).
+type EdgeReportAnswer struct {
+	Changed      bool          `json:"changed"`
+	Retire       bool          `json:"retire"`
+	Seq          int64         `json:"seq,omitempty"`
+	Attempt      int           `json:"attempt,omitempty"`
+	RecheckAfter time.Duration `json:"-"`
+}
+
+// ErrEdgeStaleSession is what a backend call returns (or wraps) for control's 409 stale_session: the session's epoch
+// is no longer the endpoint's current one. An *EdgeRefusal with Code "stale_session" means the same. The relay closes
+// such a connection with reason replaced (section 8.2).
+var ErrEdgeStaleSession = errors.New("relay: the edge session is stale (a newer session of the endpoint exists)")
+
+// EdgeLimits is the welcome frame's limits object; a client's hello may carry one too, saying the most it takes
+// (only mcp_frame_bytes is read from a hello). The event and replay fields are the relay's per-connection buckets
+// and the device's unacked record window (section 5.3).
 type EdgeLimits struct {
 	MCPFrameBytes int `json:"mcp_frame_bytes"`
+	EventsPerS    int `json:"events_per_s,omitempty"`
+	EventBurst    int `json:"event_burst,omitempty"`
+	ReplayPerS    int `json:"replay_per_s,omitempty"`
+	ReplayBurst   int `json:"replay_burst,omitempty"`
+	EventWindow   int `json:"event_window,omitempty"`
 }
 
 // edgeMCPFrameBytes is the configured MCP frame limit, clamped.
@@ -277,44 +381,117 @@ type EdgeConnectivity struct {
 	// Device is the hello's device block as sent (online reports only; nil without one), Phase 5. Announce gets it
 	// too; online carries it for backends that act on the online report (OTA offers, part C).
 	Device json.RawMessage
+	// Epoch is the session's epoch (every report; control answers a stale one with written: false). Storage is the
+	// device's latest storage health block (seen reports; nil when the device sent none), section 5.7.
+	Epoch   int64
+	Storage json.RawMessage
 }
 
-// EdgeEvent is an event the relay accepted: its resource and event are accepted, it is within the rate limit and
-// its payload passes the event's payload_schema.
+// Outbox record kinds (EdgeEvent.Kind).
+const (
+	EdgeKindEvent   = "event"   // an event frame
+	EdgeKindState   = "state"   // a history state frame (state with history: true)
+	EdgeKindDropped = "dropped" // an events_dropped frame
+)
+
+// Sources of EdgeEvent.OccurredAt (section 5.4).
+const (
+	EdgeOccurredDeviceClock  = "device_clock"
+	EdgeOccurredDeviceUptime = "device_uptime"
+	EdgeOccurredReceived     = "received"
+)
+
+// EdgeEventsDropped is the body of a drop report: the dropped records' hseq ranges, how many, and why (overflow,
+// expired or sleep).
+type EdgeEventsDropped struct {
+	Ranges [][2]int64 `json:"ranges"`
+	Count  int64      `json:"count"`
+	Reason string     `json:"reason"`
+}
+
+// EdgeEvent is an outbox record the relay checked (section 5.3): an event, a history state or a drop report. Its
+// resource (and event) are accepted, it is within the rate limits, and its payload passes the schema. ID is the
+// record id "<generation>.<boot>.<hseq>" as the device sent it; Generation, Boot and HSeq are its parts (generation
+// 0: the generation this session's announce assigned). Payload is the event's payload ({} when none) or the
+// history state. Dropped is set for a drop report.
 type EdgeEvent struct {
+	ID         string
+	Generation int64
+	Boot       int64
+	HSeq       int64
+	Kind       string
 	ResourceID string
 	Resource   string // the resource key
-	Event      string
-	// Key is the device's idempotency key, empty when it sent none. EventKey is the trigger event key
-	// "<endpoint_id>:<key>"; without a device key the relay makes a random one and dedup cannot help.
-	Key        string
-	EventKey   string
-	Payload    json.RawMessage // {} when the device sent none
-	ReceivedAt time.Time
+	Event      string // empty for a history state
+	// Key is the device's business idempotency key, empty when it sent none. EventKey is the trigger event key:
+	// "<endpoint_id>:<key>" with a key, else "<endpoint_id>:<record id>" (section 5.1).
+	Key              string
+	EventKey         string
+	Payload          json.RawMessage
+	OccurredAt       time.Time
+	OccurredAtSource string
+	ReceivedAt       time.Time
+	Replayed         bool
+	Dropped          *EdgeEventsDropped
 }
 
-// EdgeState is a state report the relay accepted: its resource is accepted, it is within one update per second and
-// it passes the resource's state_schema.
+// Receipt statuses (EdgeEventReceipt.Status).
+const (
+	EdgeEventStored    = "stored"
+	EdgeEventDuplicate = "duplicate"
+	EdgeEventRefused   = "refused"
+)
+
+// EdgeEventReceipt is control's answer for one record of an Events call. Stored and duplicate are acked to the
+// device; refused (with Code) is acked as refused. A record with no receipt is not acked: the device sends it again.
+type EdgeEventReceipt struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Code   string `json:"code,omitempty"`
+}
+
+// EdgeState is a plain state report the relay accepted: its resource is accepted, it is within one update per
+// second and it passes the resource's state_schema. Generation, Boot and SSeq order it (section 6.1): Generation is
+// the session's, Boot the hello's device.boot, SSeq the frame's. History states go to Events instead.
 type EdgeState struct {
 	ResourceID string
 	Resource   string
 	State      json.RawMessage
 	ReceivedAt time.Time
+	Epoch      int64
+	Generation int64
+	Boot       int64
+	SSeq       int64
+	// OccurredAt and OccurredAtSource are worked out as for events (section 5.4).
+	OccurredAt       time.Time
+	OccurredAtSource string
 }
 
 // EdgeBackend is what the router implements on top of control-service. Every call gets a context with a timeout.
+// Calls about a session carry its epoch; ErrEdgeStaleSession (or an *EdgeRefusal with code stale_session) from any
+// of them closes the connection with reason replaced.
 type EdgeBackend interface {
 	// Verify checks a device key. ErrEdgeInvalidKey for a bad key (401); any other error is 503.
 	Verify(ctx context.Context, key string) (EdgeIdentity, error)
-	// Announce applies the Phase 1 rules to the capability document of a hello and returns the welcome content.
-	// *EdgeRefusal refuses the document (the device gets an error frame and no welcome).
+	// Announce applies the Phase 1 rules to the capability document of a hello and returns the welcome content,
+	// with the new session's epoch. *EdgeRefusal refuses the document (the device gets an error frame and no
+	// welcome).
 	Announce(ctx context.Context, ep EdgeEndpoint, a EdgeAnnouncement) (EdgeWelcome, error)
 	// Connectivity reports online, offline and last-seen changes.
 	Connectivity(ctx context.Context, ep EdgeEndpoint, c EdgeConnectivity) error
-	// Event hands over an accepted event (to the trigger engine).
-	Event(ctx context.Context, ep EdgeEndpoint, ev EdgeEvent) error
-	// State stores an accepted state report.
+	// Events stores up to 32 checked outbox records in one transaction and answers a receipt per record. An error
+	// means nothing was stored: the relay answers each record unavailable and the device keeps it.
+	Events(ctx context.Context, ep EdgeEndpoint, epoch int64, events []EdgeEvent) ([]EdgeEventReceipt, error)
+	// State stores an accepted plain state report.
 	State(ctx context.Context, ep EdgeEndpoint, st EdgeState) error
+	// CommandReport records a report the relay makes itself (stages, refusals, recheck outcomes, acks nobody waits
+	// for).
+	CommandReport(ctx context.Context, ep EdgeEndpoint, epoch int64, r EdgeCommandReport) (EdgeReportAnswer, error)
+	// RecheckNext reports the last recheck frame of the session and returns the next batch (at most 32 items) and
+	// whether more wait. No items: reconciliation is done for now.
+	RecheckNext(ctx context.Context, ep EdgeEndpoint, epoch int64, frame EdgeRecheckFrame) ([]EdgeRecheck, bool, error)
+	// Health stores a storage health block (a health frame's storage).
+	Health(ctx context.Context, ep EdgeEndpoint, epoch int64, storage json.RawMessage) error
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -328,6 +505,39 @@ const (
 	EdgeCommandNotConnected = "not_connected" // nothing was sent
 )
 
+// Command stages (EdgeCommandResult.Stage), from the device's stage frames (journal-tracked commands only).
+const (
+	EdgeStageReceived  = "received"
+	EdgeStageExecuting = "executing"
+)
+
+// Unknown reasons the relay sets on an unknown result (EdgeCommandResult.UnknownReason, section 4.1).
+const (
+	EdgeUnknownNoAck          = "no_ack"
+	EdgeUnknownConnectionLost = "connection_lost"
+	EdgeUnknownRouterShutdown = "router_shutdown"
+	// EdgeUnknownNotConfirmable: an adapted device's command whose mapping has confirm_by none (reliability spec
+	// 14.3, 14.5). Final: nothing will ever confirm it.
+	EdgeUnknownNotConfirmable = "not_confirmable"
+)
+
+// EdgeCodeRouterDraining is the Code of a not_connected answer while the router drains (section 7.1).
+const EdgeCodeRouterDraining = "router_draining"
+
+// EdgeCodeStaleSession is the Code of a not_connected answer to a command for another session's epoch, and the error
+// code of a device refusal about one.
+const EdgeCodeStaleSession = "stale_session"
+
+// Delivery ordering of a command frame (EdgeCommand.Order).
+const EdgeOrderLatest = "latest"
+
+// edgeDeviceRefusals are the device error codes that refuse a command before it ran (section 2.3): the command was
+// definitely not executed.
+var edgeDeviceRefusals = map[string]bool{
+	"stale_session": true, "expired": true, "stale_command": true, "superseded": true,
+	"journal_full": true, "journal_busy": true, "storage_failed": true,
+}
+
 // EdgeCommand is one command to deliver. Name the resource by ID (res_…) or Key.
 type EdgeCommand struct {
 	// ID is the command's lifecycle id; a retry with the same id is answered by the device from its dedup memory.
@@ -337,8 +547,17 @@ type EdgeCommand struct {
 	Resource   string // resource key, when ResourceID is empty
 	Command    string
 	Args       json.RawMessage // {} when empty
-	// Timeout is how long to wait for the ack, and the frame's ttl_ms: 0 means 10 s, more than 60 s means 60 s.
+	// Timeout is the response timeout, how long to wait for the ack: 0 means 10 s, more than 60 s means 60 s.
 	Timeout time.Duration
+	// Seq is the attempt's seq and Epoch the session the command was authorized for (control's command record). A
+	// command whose Epoch is not the connection's is not sent: not_connected with code stale_session. Journal and
+	// Order ("latest" or empty) go in the frame. TTL is the admission deadline (the frame's ttl_ms): 0 means the
+	// response timeout; a TTL under 500 ms is not sent (failed, code expired, not executed; reported expired).
+	Seq     int64  `json:",omitempty"`
+	Epoch   int64  `json:",omitempty"`
+	Journal bool   `json:",omitempty"`
+	Order   string `json:",omitempty"`
+	TTL     time.Duration
 }
 
 // EdgeCommandResult is the device's answer, or why there is none.
@@ -349,17 +568,33 @@ type EdgeCommandResult struct {
 	// Error is the device's error text with failed, or the relay's reason with unknown and not_connected.
 	Error string
 	// Code is set when the refusal came from an error frame or from the relay's own checks: unknown_resource,
-	// unknown_command, frame_too_large, or the device's error code.
+	// unknown_command, frame_too_large, expired, or the device's error code; with not_connected, router_draining or
+	// stale_session.
 	Code string
+	// Stage is the last stage frame of the command (received or executing), kept when the wait ends without an ack.
+	// UnknownReason says why a result is unknown: no_ack, connection_lost or router_shutdown.
+	Stage         string `json:",omitempty"`
+	UnknownReason string `json:",omitempty"`
+	// Replayed: the device answered from its record without running the command again. Recorded is the ack's
+	// recorded flag (journal-tracked commands; false: the outcome write failed), nil when the ack had none.
+	Replayed bool  `json:",omitempty"`
+	Recorded *bool `json:",omitempty"`
+	// NotExecuted: the device refused the command before it ran (Code says why). The relay has already reported the
+	// refusal to the backend (CommandReport, report refused).
+	NotExecuted bool `json:",omitempty"`
 }
 
 // SendEdgeCommand delivers cmd to the endpoint's live connection and waits for the ack. It never queues: an
-// endpoint with no ready connection gets not_connected at once. The resource and command must be in the
-// connection's accepted capabilities; otherwise the answer is failed and nothing is sent. Run the Phase 1 authorize
-// check before calling this.
+// endpoint with no ready connection, or whose session is not cmd.Epoch, gets not_connected at once. The resource and
+// command must be in the connection's accepted capabilities; otherwise the answer is failed and nothing is sent. Run
+// the authorize check before calling this. While the router drains it answers not_connected, code router_draining.
 func (s *Server) SendEdgeCommand(ctx context.Context, endpointID string, cmd EdgeCommand) EdgeCommandResult {
 	if strings.TrimSpace(cmd.ID) == "" {
 		cmd.ID = "cmd_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
+	if s.Draining() {
+		log.Printf("relay: edge command %s to endpoint %s: not_connected (router draining)", cmd.ID, endpointID)
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Code: EdgeCodeRouterDraining, Error: "the router is shutting down"}
 	}
 	ec := s.edgeTable().get(endpointID)
 	if ec == nil {
@@ -369,6 +604,7 @@ func (s *Server) SendEdgeCommand(ctx context.Context, endpointID string, cmd Edg
 		log.Printf("relay: edge command %s to endpoint %s: not_connected", cmd.ID, endpointID)
 		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandNotConnected, Error: "the endpoint is not connected"}
 	}
+	edgeFault(EdgeFaultDispatch, ec, cmd.ID) // boundary 2: the router received the dispatch (build tag edgefault)
 	res := ec.sendCommand(ctx, cmd)
 	log.Printf("relay: edge command %s to endpoint %s resource %s %s: %s %s", cmd.ID, endpointID, cmd.Resource+cmd.ResourceID, cmd.Command, res.Status, res.Code)
 	return res
@@ -376,11 +612,23 @@ func (s *Server) SendEdgeCommand(ctx context.Context, endpointID string, cmd Edg
 
 // EdgeConnected reports whether the endpoint has a connection that finished hello and welcome.
 func (s *Server) EdgeConnected(endpointID string) bool {
+	return s.EdgeEpoch(endpointID) > 0
+}
+
+// EdgeEpoch returns the epoch of the endpoint's ready connection (on this task or, with a shared registry, another),
+// 0 when it has none. The router passes it to authorize and puts it in EdgeCommand.Epoch.
+func (s *Server) EdgeEpoch(endpointID string) int64 {
+	if s.Draining() {
+		return 0
+	}
 	ec := s.edgeTable().get(endpointID)
 	if ec == nil {
-		return s.remoteEdgeConnected(endpointID)
+		return s.remoteEdgeEpoch(endpointID)
 	}
-	return ec.isReady()
+	if !ec.isReady() {
+		return 0
+	}
+	return ec.sessionEpoch()
 }
 
 // CloseEdgeEndpoint sends close with reason to the endpoint's connection and drops it; it also forgets every cached
@@ -398,22 +646,31 @@ func (s *Server) CloseEdgeEndpoint(endpointID, reason string) bool {
 	return true
 }
 
-// CloseAllEdge closes every edge connection with reason (server_shutdown on a graceful stop).
-func (s *Server) CloseAllEdge(reason string) {
+// closeAllEdge closes every edge connection of conns with reason, in parallel; with a reconnect hint (server
+// shutdown) the close frame carries reconnect_after_ms drawn by hint for each connection.
+func closeAllEdge(conns []*edgeConn, reason string, hint func() time.Duration) {
 	var wg sync.WaitGroup
-	for _, ec := range s.edgeTable().all() {
+	for _, ec := range conns {
 		wg.Add(1)
 		go func(ec *edgeConn) {
 			defer wg.Done()
-			ec.closeWithReason(reason)
+			var after time.Duration
+			if hint != nil {
+				after = hint()
+			}
+			ec.closeWithHint(reason, after)
 		}(ec)
 	}
 	wg.Wait()
 }
 
 // PushEdgeWelcome replaces the endpoint's accepted set and sends it a new welcome, for example after an admin
-// approved pending commands (spec section 3.3). It reports whether a ready connection got it.
+// approved pending commands (spec section 3.3). It reports whether a ready connection got it. The connection keeps
+// its epoch and generation.
 func (s *Server) PushEdgeWelcome(endpointID string, w EdgeWelcome) bool {
+	if s.Draining() {
+		return false
+	}
 	ec := s.edgeTable().get(endpointID)
 	if ec == nil {
 		return s.remoteEdgePushWelcome(endpointID, w)
@@ -421,13 +678,54 @@ func (s *Server) PushEdgeWelcome(endpointID string, w EdgeWelcome) bool {
 	if !ec.isReady() {
 		return false
 	}
-	return ec.applyWelcome(w) == nil
+	return ec.applyWelcome(w, false) == nil
+}
+
+// SendEdgeRecheck sends a recheck frame with items (at most 32; more are cut) on the endpoint's ready connection, for
+// a mid-session recheck (section 4.5: an unknown no_ack row, 30 s later, on the same session). The relay reports the
+// frame to RecheckNext once its attempt completes, as for the welcome's batch. It reports whether the frame was sent:
+// false when the endpoint has no ready connection (on this task or the one holding it), the router drains, or a
+// recheck frame of the session is still waiting for answers. In the last case the running batches already cover
+// every unknown command of the endpoint (RecheckNext answers them oldest first), so nothing is lost.
+func (s *Server) SendEdgeRecheck(endpointID string, items []EdgeRecheck) bool {
+	if s.Draining() || len(items) == 0 {
+		return false
+	}
+	ec := s.edgeTable().get(endpointID)
+	if ec == nil {
+		return s.remoteEdgeRecheck(endpointID, items)
+	}
+	if !ec.isReady() {
+		return false
+	}
+	return ec.sendRecheck(items, false) == nil
+}
+
+// SendEdgeJournalAck sends a journal_ack frame with seqs (journal-tracked commands whose final outcome control has
+// committed) to the endpoint's ready connection, on this task or the one holding it. The router calls it when its
+// own report of a waited command answers retire; the relay sends one itself after its own reports. It reports
+// whether the frame was sent. Not sent while draining (the welcome of the next session carries the list).
+func (s *Server) SendEdgeJournalAck(endpointID string, seqs []int64) bool {
+	if s.Draining() || len(seqs) == 0 {
+		return false
+	}
+	ec := s.edgeTable().get(endpointID)
+	if ec == nil {
+		return s.remoteEdgeJournalAck(endpointID, seqs)
+	}
+	if !ec.isReady() {
+		return false
+	}
+	return ec.sendJournalAck(seqs) == nil
 }
 
 // SendEdgeDesired sends a desired frame for one resource (by id) to the endpoint's ready connection. It reports
 // whether the frame was sent: false when the endpoint is not connected, the connection does not have the resource
-// among its accepted ones, or the frame would be over 64 KB.
+// among its accepted ones, the frame would be over 64 KB, or the router drains.
 func (s *Server) SendEdgeDesired(endpointID, resourceID string, state json.RawMessage) bool {
+	if s.Draining() {
+		return false
+	}
 	ec := s.edgeTable().get(endpointID)
 	if ec == nil {
 		return s.remoteEdgeDesired(endpointID, "", resourceID, state) // another router task may hold it
@@ -454,6 +752,10 @@ type edgeTable struct {
 
 	cacheMu sync.Mutex
 	cache   map[[32]byte]edgeCacheEntry
+
+	// replay is the server-wide replay bucket (ServerConfig.EdgeReplayPerSecond).
+	replayMu sync.Mutex
+	replay   edgeBucket
 }
 
 type edgeCacheEntry struct {
@@ -491,12 +793,16 @@ func (t *edgeTable) all() []*edgeConn {
 }
 
 // register makes ec the endpoint's connection and returns the one it replaced, if any. The new connection keeps the
-// old one's event budget, so reconnecting does not refill it.
+// old one's event budget, so reconnecting does not refill it. The replaced connection stops taking commands and
+// pushes while the table lock is held (reliability spec section 8.3), before its close runs.
 func (t *edgeTable) register(ec *edgeConn) *edgeConn {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	old := t.conns[ec.ep.EndpointID]
 	if old != nil {
+		old.mu.Lock()
+		old.ready = false
+		old.mu.Unlock()
 		ec.inheritLimits(old)
 		t.dropMCPLocked(ec.ep.EndpointID)
 	}
@@ -658,6 +964,16 @@ func (s *Server) VerifyEdgeKey(ctx context.Context, key string) (EdgeIdentity, e
 	if id.Status != "" && id.Status != "active" {
 		return EdgeIdentity{}, fmt.Errorf("%w: endpoint status %q", ErrEdgeInvalidKey, id.Status)
 	}
+	switch id.Protocol {
+	case "", EdgeProtocolNative:
+		id.Protocol, id.Adapter = EdgeProtocolNative, nil
+	case EdgeProtocolAdapted:
+		if absentJSON(id.Adapter) {
+			return EdgeIdentity{}, errors.New("verify answer: an adapted endpoint without its adapter mapping")
+		}
+	default:
+		return EdgeIdentity{}, fmt.Errorf("verify answer: unknown protocol %q", truncate(id.Protocol, 32))
+	}
 	if id.Promoted {
 		// A new key was just proven: the old one must not live on in any task's cache (Phase 5 D22).
 		log.Printf("relay: edge endpoint %s: new key promoted; dropping cached verify answers", id.EndpointID)
@@ -685,6 +1001,12 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.Draining() {
+		// Section 7.1: no new sessions while the router drains; come back after the reconnect spread.
+		w.Header().Set("Retry-After", strconv.Itoa(s.drainRetryAfterSeconds()))
+		http.Error(w, "server_shutdown", http.StatusServiceUnavailable)
+		return
+	}
 	id, status, err := s.verifyEdgeKey(r)
 	if err != nil {
 		log.Printf("relay: edge connect refused from %s: %d (%v)", r.RemoteAddr, status, err)
@@ -703,6 +1025,13 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "edge service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if id.Adapted() {
+		// Reliability spec 14.2: an adapted endpoint is a third-party MQTT device; the relay speaks for it. Its key
+		// never opens a native session.
+		log.Printf("relay: edge connect refused from %s: endpoint %s is adapted (MQTT only)", r.RemoteAddr, id.EndpointID)
+		http.Error(w, "adapted_endpoint: this endpoint is a third-party MQTT device; connect over MQTT", http.StatusForbidden)
+		return
+	}
 	ws, err := edgeUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // the upgrader has already answered (400 with its reason); never a 401 once the key is good
@@ -712,7 +1041,7 @@ func (s *Server) handleEdgeConnect(w http.ResponseWriter, r *http.Request) {
 
 // handleEdgeEndpoint serves the relay-token routes about one endpoint, both called by control:
 //
-//	POST /relay/edge/endpoints/{id}/close    {"reason":"revoked"|"rotated"}  on revoke and rotate
+//	POST /relay/edge/endpoints/{id}/close    {"reason":"revoked"|"rotated"|"reconfigured"}  on revoke, rotate, adapter save
 //	POST /relay/edge/endpoints/{id}/welcome  an EdgeWelcome                  after an admin approves or rejects
 //	POST /relay/edge/endpoints/{id}/rekey    {"key":"are_…"}                  on schedule or "Rotate with overlap"
 func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -747,9 +1076,13 @@ func (s *Server) handleEdgeEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reason := strings.TrimSpace(body.Reason)
-	if reason != EdgeCloseRevoked && reason != EdgeCloseRotated {
-		http.Error(w, "reason must be revoked or rotated", http.StatusBadRequest)
+	if reason != EdgeCloseRevoked && reason != EdgeCloseRotated && reason != EdgeCloseReconfigured {
+		http.Error(w, "reason must be revoked, rotated or reconfigured", http.StatusBadRequest)
 		return
+	}
+	if reason == EdgeCloseReconfigured {
+		// The mapping travels in the verify answer: every task must verify again so the reconnect gets the new one.
+		s.forgetEdgeEverywhere(parts[0])
 	}
 	closed := s.CloseEdgeEndpoint(parts[0], reason)
 	writeJSON(w, http.StatusOK, map[string]any{"endpoint_id": parts[0], "closed": closed})
@@ -866,6 +1199,12 @@ func (s *Server) forwardEdgeMCP(w http.ResponseWriter, r *http.Request, resource
 	ec, key, ok := s.edgeTable().mcpTarget(resourceID)
 	if !ok {
 		return s.forwardEdgeMCPRemote(w, r, resourceID)
+	}
+	if s.Draining() {
+		// Section 7.1: no new MCP calls while the router drains (calls in flight finish in the window).
+		w.Header().Set("Retry-After", strconv.Itoa(s.drainRetryAfterSeconds()))
+		http.Error(w, "the router is shutting down", http.StatusServiceUnavailable)
+		return true
 	}
 	limit := ec.mcpFrameLimit()
 	tooLarge := fmt.Sprintf("request too large for an edge frame (%d bytes on this connection)", limit)

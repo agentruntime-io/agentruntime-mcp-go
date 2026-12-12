@@ -33,7 +33,7 @@ func helloWith(t *testing.T, ts *httptest.Server, caps, limits string) (*websock
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	hello := `{"v":1,"type":"hello","fw":"test-1.0","capabilities":` + caps
+	hello := `{"v":2,"type":"hello","fw":"test-1.0","capabilities":` + caps
 	if limits != "" {
 		hello += `,"limits":` + limits
 	}
@@ -104,7 +104,7 @@ func startResponder(ws *websocket.Conn, answerBytes int) *mcpResponder {
 				if hold != nil {
 					<-hold
 				}
-				resp, _ := json.Marshal(map[string]any{"v": 1, "type": "mcp_response", "id": m["id"], "status": 200,
+				resp, _ := json.Marshal(map[string]any{"v": 2, "type": "mcp_response", "id": m["id"], "status": 200,
 					"body": map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"blob": strings.Repeat("y", n)}}})
 				_ = r.write(resp)
 			}()
@@ -174,7 +174,7 @@ func TestEdgeMCPFrameLimitIsNegotiatedAndChecked(t *testing.T) {
 		t.Fatalf("the socket must survive an oversized answer: %d", code)
 	}
 	// Device frames stay at 64 KB on the same connection.
-	big := fmt.Sprintf(`{"v":1,"type":"event","resource":"sensor","event":"tick","key":"k1","payload":{"pad":%q}}`, strings.Repeat("p", 70*1024))
+	big := fmt.Sprintf(`{"v":2,"type":"event","resource":"sensor","event":"tick","key":"k1","payload":{"pad":%q}}`, strings.Repeat("p", 70*1024))
 	if err := r.write([]byte(big)); err != nil {
 		t.Fatal(err)
 	}
@@ -306,23 +306,23 @@ func TestEdgeWelcomePushRoute(t *testing.T) {
 	}
 	f := readFrame(t, ws)
 	got, _ := json.Marshal(f)
-	want := `{"accepted":{"local":[],"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","limits":{"mcp_frame_bytes":1048576},"pending":{"relay1":["self_destruct"]},"queued":0,"type":"welcome","v":1}`
+	want := `{"accepted":{"local":[],"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","epoch":1,"generation":1,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":1048576,"replay_burst":50,"replay_per_s":20},"pending":{"relay1":["self_destruct"]},"queued":0,"type":"welcome","v":2}`
 	if string(got) != want {
 		t.Fatalf("pushed welcome\n got %s\nwant %s (the body's limits are ignored; the hello's negotiated limit stays)", got, want)
 	}
 	// The pushed set is in force: reboot is now a command the relay sends; sensor is gone.
 	res := make(chan EdgeCommandResult, 1)
 	go func() {
-		res <- srv.SendEdgeCommand(t.Context(), "ep_1", EdgeCommand{ID: "c1", Resource: "relay1", Command: "reboot", Timeout: time.Second})
+		res <- srv.SendEdgeCommand(t.Context(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), ID: "c1", Resource: "relay1", Command: "reboot", Timeout: time.Second})
 	}()
 	if cmd := readFrame(t, ws); cmd["type"] != "command" || cmd["command"] != "reboot" {
 		t.Fatalf("command frame %v", cmd)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"ack","id":"c1","status":"done"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ack","id":"c1","status":"done"}`)
 	if r := <-res; r.Status != EdgeCommandDone {
 		t.Fatalf("reboot after the push: %+v", r)
 	}
-	if r := srv.SendEdgeCommand(t.Context(), "ep_1", EdgeCommand{Resource: "sensor", Command: "x"}); r.Code != "unknown_resource" {
+	if r := srv.SendEdgeCommand(t.Context(), "ep_1", EdgeCommand{Epoch: srv.EdgeEpoch("ep_1"), Resource: "sensor", Command: "x"}); r.Code != "unknown_resource" {
 		t.Fatalf("a resource the push removed: %+v", r)
 	}
 }

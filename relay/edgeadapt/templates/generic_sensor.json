@@ -1,0 +1,33 @@
+{
+  "name": "generic_sensor",
+  "version": 1,
+  "title": "Generic MQTT sensor",
+  "for": "Any MQTT sensor that publishes JSON or a plain value",
+  "vars": {
+    "topic": {"type": "string", "default": "tele/sensor", "pattern": "^[^/#+\\s][^#\\s]{0,127}$", "description": "Topic the sensor publishes on, after edge/ext/<endpoint id>/ (+ and a final # allowed)"},
+    "fields": {"type": "array", "max_items": 16, "description": "The readings to keep",
+               "default": [{"name": "value", "path": "$.value", "type": "number"}],
+               "items": {
+                 "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$", "description": "Our state field"},
+                 "path": {"type": "string", "pattern": "^\\$.{0,127}$", "description": "Where the reading is: $text for the whole payload, or a path like $.temp"},
+                 "type": {"type": "string", "enum": ["number", "integer", "string", "boolean"], "default": "number"}}}
+  },
+  "settings": {
+    "format": "lines",
+    "title": "Device MQTT settings",
+    "value": "Server: {mqtt_host}:{mqtt_port} (TLS, trusting Amazon Root CA 1)\nClient id: {endpoint_id}\nUser: {endpoint_id}\nPassword: {key}\nTopic: edge/ext/{endpoint_id}/{topic}"
+  },
+  "mapping": {
+    "v": 1,
+    "resources": {
+      "sensor": {
+        "name": "Sensor",
+        "state_schema": {"type": "object", "properties": {"$for": "fields", "key": "{item.name}", "value": {"type": "{item.type}"}}},
+        "state": [
+          {"topic": "{base}/{topic}",
+           "set": {"$for": "fields", "key": "{item.name}", "value": {"path": "{item.path}", "type": "{item.type}"}}, "merge": true}
+        ]
+      }
+    }
+  }
+}

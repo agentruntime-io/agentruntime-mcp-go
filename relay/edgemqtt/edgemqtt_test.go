@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -45,6 +46,8 @@ type fakeBackend struct {
 	connectivity []relay.EdgeConnectivity
 	events       []relay.EdgeEvent
 	states       []relay.EdgeState
+	epoch        int64
+	reports      []relay.EdgeCommandReport
 }
 
 func newFakeBackend() *fakeBackend {
@@ -80,7 +83,8 @@ func (f *fakeBackend) Announce(_ context.Context, _ relay.EdgeEndpoint, a relay.
 	if err := json.Unmarshal(a.Capabilities, &doc); err != nil {
 		return relay.EdgeWelcome{}, &relay.EdgeRefusal{Code: "invalid_capabilities", Message: err.Error()}
 	}
-	w := relay.EdgeWelcome{Queued: f.queued}
+	f.epoch++
+	w := relay.EdgeWelcome{Queued: f.queued, Epoch: f.epoch, Generation: 1}
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, relay.EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Capabilities: r.EdgeCapabilities})
 	}
@@ -94,10 +98,29 @@ func (f *fakeBackend) Connectivity(_ context.Context, _ relay.EdgeEndpoint, c re
 	return nil
 }
 
-func (f *fakeBackend) Event(_ context.Context, _ relay.EdgeEndpoint, ev relay.EdgeEvent) error {
+func (f *fakeBackend) Events(_ context.Context, _ relay.EdgeEndpoint, _ int64, evs []relay.EdgeEvent) ([]relay.EdgeEventReceipt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.events = append(f.events, ev)
+	out := make([]relay.EdgeEventReceipt, 0, len(evs))
+	for _, ev := range evs {
+		f.events = append(f.events, ev)
+		out = append(out, relay.EdgeEventReceipt{ID: ev.ID, Status: relay.EdgeEventStored})
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) CommandReport(_ context.Context, _ relay.EdgeEndpoint, _ int64, r relay.EdgeCommandReport) (relay.EdgeReportAnswer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reports = append(f.reports, r)
+	return relay.EdgeReportAnswer{Changed: true}, nil
+}
+
+func (f *fakeBackend) RecheckNext(context.Context, relay.EdgeEndpoint, int64, relay.EdgeRecheckFrame) ([]relay.EdgeRecheck, bool, error) {
+	return nil, false, nil
+}
+
+func (f *fakeBackend) Health(context.Context, relay.EdgeEndpoint, int64, json.RawMessage) error {
 	return nil
 }
 
@@ -167,6 +190,7 @@ type client struct {
 	noAck atomic.Bool // stop answering QoS 1 publishes with PUBACK
 	next  uint16
 	wmu   sync.Mutex
+	kept  []packets.Packet // publishes put aside by subscribeAll (adapter_test.go)
 }
 
 func dialWS(t *testing.T, e *env) net.Conn {
@@ -381,7 +405,7 @@ func ready(t *testing.T, e *env, v byte) (*client, map[string]any) {
 	if sa := c.subscribe(DownTopic("ep_1")); len(sa.ReasonCodes) != 1 || sa.ReasonCodes[0] != 1 {
 		t.Fatalf("suback %v", sa.ReasonCodes)
 	}
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"hello","fw":"mqtt-1.0","capabilities":`+testCaps+`}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"hello","fw":"mqtt-1.0","capabilities":`+testCaps+`}`)
 	if pa := c.expect(packets.Puback); pa.ReasonCode != 0 {
 		t.Fatalf("hello puback %d", pa.ReasonCode)
 	}
@@ -476,7 +500,7 @@ func TestHelloCommandRoundTripAndUnsupportedTransport(t *testing.T) {
 
 	res := make(chan relay.EdgeCommandResult, 1)
 	go func() {
-		res <- e.srv.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{ID: "cmd_1", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+		res <- e.srv.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{Epoch: e.srv.EdgeEpoch("ep_1"), ID: "cmd_1", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	}()
 	pk := c.expect(packets.Publish)
 	if pk.TopicName != DownTopic("ep_1") || pk.FixedHeader.Qos != 1 {
@@ -487,7 +511,7 @@ func TestHelloCommandRoundTripAndUnsupportedTransport(t *testing.T) {
 	if cmd["type"] != "command" || cmd["id"] != "cmd_1" || cmd["resource"] != "relay1" {
 		t.Fatalf("command frame %v", cmd)
 	}
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"ack","id":"cmd_1","status":"done","result":{"relay":true}}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"ack","id":"cmd_1","status":"done","result":{"relay":true}}`)
 	select {
 	case r := <-res:
 		if r.Status != relay.EdgeCommandDone || string(r.Result) != `{"relay":true}` {
@@ -504,24 +528,29 @@ func TestHelloCommandRoundTripAndUnsupportedTransport(t *testing.T) {
 func TestEventsStateAndQoS1Duplicates(t *testing.T) {
 	e := newEnv(t, "")
 	c, _ := ready(t, e, 4)
-	ev := `{"v":1,"type":"event","resource":"relay1","event":"button_pressed","key":"k1","payload":{}}`
+	ev := `{"v":2,"type":"event","id":"1.1.1","resource":"relay1","event":"button_pressed","key":"k1","payload":{}}`
 	id := c.publish(UpTopic("ep_1"), 1, false, ev)
 	c.expect(packets.Puback)
 	// The same QoS 1 publish again (DUP set, same packet id), as a client does when the PUBACK was lost.
 	c.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1, Dup: true}, TopicName: UpTopic("ep_1"), PacketID: id, Payload: []byte(ev)})
 	c.expect(packets.Puback)
-	c.publish(UpTopic("ep_1"), 0, false, `{"v":1,"type":"state","resource":"relay1","state":{"relay":true}}`)
-	waitFor(t, "two events and a state", func() bool { _, evs, sts := e.be.snapshot(); return len(evs) == 2 && len(sts) == 1 })
+	c.publish(UpTopic("ep_1"), 0, false, `{"v":2,"type":"state","resource":"relay1","state":{"relay":true},"sseq":1}`)
+	// The duplicate arrives within the same batch: it is answered by the first one's ack, and stored once.
+	waitFor(t, "an event and a state", func() bool { _, evs, sts := e.be.snapshot(); return len(evs) == 1 && len(sts) == 1 })
 	_, evs, sts := e.be.snapshot()
-	if evs[0].EventKey != "ep_1:k1" || evs[1].EventKey != evs[0].EventKey {
-		t.Fatalf("event keys %q %q: a duplicate must carry the same key so the trigger engine drops it", evs[0].EventKey, evs[1].EventKey)
+	if evs[0].ID != "1.1.1" || evs[0].EventKey != "ep_1:k1" {
+		t.Fatalf("event %+v", evs[0])
 	}
 	if string(sts[0].State) != `{"relay":true}` {
 		t.Fatalf("state %s", sts[0].State)
 	}
+	// The device hears event_ack for the record (the platform's guarantee; PUBACK only means the broker got it).
+	if f := c.frameOf("event_ack"); fmt.Sprint(f["ids"]) != "[1.1.1]" {
+		t.Fatalf("event_ack %v", f)
+	}
 	// A repeated ack for a command nobody waits for is harmless.
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"ack","id":"cmd_gone","status":"done"}`)
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"ack","id":"cmd_gone","status":"done"}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"ack","id":"cmd_gone","status":"done"}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"ack","id":"cmd_gone","status":"done"}`)
 	c.expect(packets.Puback)
 	c.expect(packets.Puback)
 }
@@ -592,7 +621,7 @@ func TestCrossEndpointIsolation(t *testing.T) {
 	}
 	c2.subscribe(DownTopic("ep_2"))
 	c1, _ := ready(t, e, 4)
-	go e.srv.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{ID: "cmd_x", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`), Timeout: time.Second})
+	go e.srv.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{Epoch: e.srv.EdgeEpoch("ep_1"), ID: "cmd_x", ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`), Timeout: time.Second})
 	if f := c1.frameOf("command"); f["id"] != "cmd_x" {
 		t.Fatalf("ep_1 command %v", f)
 	}
@@ -618,7 +647,7 @@ func TestTakeoverReplaced(t *testing.T) {
 		t.Fatalf("new connection connack %d present=%v", ack.ReasonCode, ack.SessionPresent)
 	}
 	c2.subscribe(DownTopic("ep_1"))
-	c2.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"hello","fw":"mqtt-2","capabilities":`+testCaps+`}`)
+	c2.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"hello","fw":"mqtt-2","capabilities":`+testCaps+`}`)
 	c2.frameOf("welcome")
 	waitFor(t, "second online", func() bool { cs, _, _ := e.be.snapshot(); return len(cs) == 2 })
 	time.Sleep(200 * time.Millisecond)
@@ -653,7 +682,7 @@ func TestCloseOnRevoke(t *testing.T) {
 func TestMaxPacket(t *testing.T) {
 	e := newEnv(t, "")
 	c, _ := ready(t, e, 4)
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"event","pad":"`+strings.Repeat("x", MaxPacketBytes)+`"}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"event","pad":"`+strings.Repeat("x", MaxPacketBytes)+`"}`)
 	c.expectEnd()
 }
 
@@ -662,7 +691,7 @@ func TestSleepCycle(t *testing.T) {
 	c, _ := ready(t, e, 4)
 	waitFor(t, "online", func() bool { cs, _, _ := e.be.snapshot(); return len(cs) == 1 })
 	before := time.Now()
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"sleep","for_s":300}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"sleep","for_s":300}`)
 	c.send(packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Disconnect}})
 	waitFor(t, "offline", func() bool { cs, _, _ := e.be.snapshot(); return len(cs) == 2 })
 	cs, _, _ := e.be.snapshot()
@@ -673,7 +702,7 @@ func TestSleepCycle(t *testing.T) {
 	if d := off.WakeAt.Sub(before); d < 299*time.Second || d > 305*time.Second {
 		t.Fatalf("wake_at %s after the frame, want about 300 s", d)
 	}
-	res := e.srv.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	res := e.srv.SendEdgeCommand(context.Background(), "ep_1", relay.EdgeCommand{Epoch: e.srv.EdgeEpoch("ep_1"), ResourceID: "res_relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	if res.Status != relay.EdgeCommandNotConnected {
 		t.Fatalf("command to a sleeping device: %+v", res)
 	}
@@ -707,7 +736,7 @@ func TestTCPListener(t *testing.T) {
 		t.Fatalf("connack %d", ack.ReasonCode)
 	}
 	c.subscribe(DownTopic("ep_1"))
-	c.publish(UpTopic("ep_1"), 1, false, `{"v":1,"type":"hello","fw":"tcp","capabilities":`+testCaps+`}`)
+	c.publish(UpTopic("ep_1"), 1, false, `{"v":2,"type":"hello","fw":"tcp","capabilities":`+testCaps+`}`)
 	c.frameOf("welcome")
 }
 

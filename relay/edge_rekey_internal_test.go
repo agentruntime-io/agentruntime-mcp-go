@@ -50,7 +50,7 @@ func relayPost(t *testing.T, ts *httptest.Server, path, token, body string) (int
 	return resp.StatusCode, strings.TrimSpace(string(b))
 }
 
-const rekeyHello = `{"v":1,"type":"hello","fw":"test-1.0","device":{"hardware_id":"aa:bb","lib":"edge-arduino/0.3.0","features":["rekey","ota"]},"capabilities":` + testCaps + `}`
+const rekeyHello = `{"v":2,"type":"hello","fw":"test-1.0","device":{"hardware_id":"aa:bb","lib":"edge-arduino/0.3.0","features":["rekey","ota"]},"capabilities":` + testCaps + `}`
 
 func TestEdgeRekeyOnConnectAndAck(t *testing.T) {
 	b := &rekeyBackend{fakeEdgeBackend: newFakeEdgeBackend(), rekey: "are_ep_1_newnewnew"}
@@ -74,9 +74,9 @@ func TestEdgeRekeyOnConnectAndAck(t *testing.T) {
 		t.Fatalf("announce: %+v", a)
 	}
 	// A wrong id is refused; the right one closes the socket with reason rekey.
-	sendJSON(t, ws, `{"v":1,"type":"rekey_ack","id":"rk_other"}`)
+	sendJSON(t, ws, `{"v":2,"type":"rekey_ack","id":"rk_other"}`)
 	expectError(t, ws, "unknown_rekey")
-	sendJSON(t, ws, map[string]any{"v": 1, "type": "rekey_ack", "id": rk["id"]})
+	sendJSON(t, ws, map[string]any{"v": 2, "type": "rekey_ack", "id": rk["id"]})
 	if f := readFrame(t, ws); f["type"] != "close" || f["reason"] != "rekey" {
 		t.Fatalf("close: %v", f)
 	}
@@ -97,7 +97,7 @@ func TestEdgeRekeyNotSentToClientWithoutFeature(t *testing.T) {
 	if srv.SendEdgeRekey("ep_1", "are_ep_1_other") {
 		t.Fatal("rekey sent to a client that did not announce rekey")
 	}
-	sendJSON(t, ws, `{"v":1,"type":"ping","id":"p1"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ping","id":"p1"}`)
 	if f := readFrame(t, ws); f["type"] != "pong" {
 		t.Fatalf("the announce answer's key reached a client without rekey: %v", f)
 	}
@@ -111,7 +111,7 @@ func TestEdgeHelloDeviceValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sendJSON(t, ws, `{"v":1,"type":"hello","fw":"1","device":`+dev+`,"capabilities":`+testCaps+`}`)
+		sendJSON(t, ws, `{"v":2,"type":"hello","fw":"1","device":`+dev+`,"capabilities":`+testCaps+`}`)
 		expectError(t, ws, "invalid_hello")
 		_ = ws.Close()
 	}
@@ -151,7 +151,7 @@ func TestEdgeRekeyRoute(t *testing.T) {
 	if f := readFrame(t, ws); f["type"] != "welcome" {
 		t.Fatalf("welcome: %v", f)
 	}
-	sendJSON(t, ws, `{"v":1,"type":"ping","id":"p2"}`)
+	sendJSON(t, ws, `{"v":2,"type":"ping","id":"p2"}`)
 	if f := readFrame(t, ws); f["type"] != "pong" {
 		t.Fatalf("a pushed welcome sent a key: %v", f)
 	}
@@ -219,7 +219,7 @@ type loopRegistry struct {
 
 func (loopRegistry) TaskID() string { return "me" }
 func (loopRegistry) Owner(context.Context, string) (EdgeOwner, error) {
-	return EdgeOwner{TaskID: "other", ConnID: "c1"}, nil
+	return EdgeOwner{TaskID: "other", ConnID: "c1", Epoch: 1}, nil
 }
 func (l loopRegistry) Forward(ctx context.Context, _ string, req EdgeForwardRequest) (EdgeForwardReply, error) {
 	return l.holder.handleEdgeForward(ctx, req), nil

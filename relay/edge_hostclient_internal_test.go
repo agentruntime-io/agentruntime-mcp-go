@@ -78,21 +78,22 @@ func TestEdgeHostClientConformance(t *testing.T) {
 		t.Fatalf("connectivity %+v", c[0])
 	}
 
-	first := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	first := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Epoch: srv.EdgeEpoch("ep_conformance"), ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	if first.Status != EdgeCommandDone || string(first.Result) != `{"relay":true}` {
 		t.Fatalf("set_relay: %+v", first)
 	}
-	again := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
+	again := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Epoch: srv.EdgeEpoch("ep_conformance"), ID: "cmd_host_1", Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":true}`)})
 	if again.Status != first.Status || string(again.Result) != string(first.Result) {
 		t.Fatalf("repeated id answered differently: %+v vs %+v", again, first)
 	}
-	off := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`)})
+	off := srv.SendEdgeCommand(context.Background(), "ep_conformance", EdgeCommand{Epoch: srv.EdgeEpoch("ep_conformance"), Resource: "relay1", Command: "set_relay", Args: json.RawMessage(`{"on":false}`)})
 	if off.Status != EdgeCommandDone || string(off.Result) != `{"relay":false}` {
 		t.Fatalf("set_relay off: %+v", off)
 	}
 
-	// After welcome the client reports state, presses the button and sends a burst of 100 events, of which its
-	// own limiter lets about 50 through. Wait until no new event arrives for a second.
+	// After welcome the client reports state, presses the button and emits a burst of 100 events into its acked
+	// outbox (protocol v2). The outbox drains at the relay's live rate (10/s, burst 50); what overflows it is
+	// dropped oldest-first and reported in a dropped record. Wait until no new record arrives for 2 s.
 	wait("events and state", 10*time.Second, func() bool {
 		_, ev, st, _ := b.snapshot()
 		return len(ev) >= 40 && len(st) >= 1
@@ -103,7 +104,7 @@ func TestEdgeHostClientConformance(t *testing.T) {
 			break
 		}
 		last = len(ev)
-		time.Sleep(time.Second)
+		time.Sleep(2 * time.Second) // the outbox drains at 10/s: a 2 s gap means it is empty
 	}
 	_, ev, st, _ := b.snapshot()
 	keys := map[string]bool{}
@@ -142,14 +143,53 @@ func TestEdgeHostClientConformance(t *testing.T) {
 	if n := strings.Count(log, "set_relay on="); n != 2 {
 		t.Fatalf("the handler ran %d times for two distinct commands and one repeated id; want 2", n)
 	}
-	m := regexp.MustCompile(`burst: (\d+) of 100 events sent`).FindStringSubmatch(log)
+	m := regexp.MustCompile(`burst: (\d+) of 100 events kept in the outbox`).FindStringSubmatch(log)
 	if m == nil {
 		t.Fatal("no burst line in the client log")
 	}
-	sent, _ := strconv.Atoi(m[1])
-	if len(ev) != sent+1 {
-		t.Fatalf("client sent %d events (1 press + %d burst), relay accepted %d", sent+1, sent, len(ev))
+	kept, _ := strconv.Atoi(m[1])
+	// Protocol v2 accounting (reliability spec 5.2, R6 conformance contract): every button_pressed record of the
+	// boot (1 press + the kept burst) reaches the relay exactly once, either as an event or inside a dropped
+	// record's ranges (overflow of the outbox). Dropped records take an hseq of their own.
+	covered := map[int64]bool{}
+	var delivered, droppedCount int64
+	cover := func(hseq int64, what string) {
+		if covered[hseq] {
+			t.Fatalf("hseq %d accounted for twice (%s)", hseq, what)
+		}
+		covered[hseq] = true
 	}
+	for _, e := range ev {
+		switch e.Kind {
+		case EdgeKindEvent:
+			if e.Event != "button_pressed" || e.Replayed {
+				t.Fatalf("unexpected event %+v", e)
+			}
+			cover(e.HSeq, "event "+e.ID)
+			delivered++
+		case EdgeKindDropped:
+			if e.Dropped == nil || e.Dropped.Reason != "overflow" {
+				t.Fatalf("dropped record %+v", e)
+			}
+			var n int64
+			for _, r := range e.Dropped.Ranges {
+				for h := r[0]; h <= r[1]; h++ {
+					cover(h, "dropped "+e.ID)
+					n++
+				}
+			}
+			if n != e.Dropped.Count {
+				t.Fatalf("dropped record %s: ranges cover %d, count says %d", e.ID, n, e.Dropped.Count)
+			}
+			droppedCount += n
+		default:
+			t.Fatalf("unexpected record kind %q: %+v", e.Kind, e)
+		}
+	}
+	if delivered+droppedCount != int64(kept)+1 {
+		t.Fatalf("client kept %d records (1 press + %d burst); relay got %d events and %d reported dropped", kept+1, kept, delivered, droppedCount)
+	}
+	t.Logf("v2 accounting: %d kept, %d delivered, %d dropped (overflow)", kept+1, delivered, droppedCount)
 	if strings.Contains(log, "server error") {
 		t.Fatalf("the relay refused a frame from the conforming client (an error frame is in the client log)")
 	}

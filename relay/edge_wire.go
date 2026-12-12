@@ -1,6 +1,6 @@
 package relay
 
-// The transport under one edge session. The session (edge_conn.go) speaks the v1 frames; a wire only moves them.
+// The transport under one edge session. The session (edge_conn.go) speaks the protocol v2 frames; a wire only moves them.
 // The WebSocket wire is /v1/edge/connect. Other transports (MQTT, Phase 4) implement EdgeWire in their own package.
 
 import (
@@ -10,7 +10,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// EdgeWire carries the v1 frames of one device connection.
+// EdgeWire carries the frames of one device connection.
 type EdgeWire interface {
 	// ReadFrame blocks for the next frame from the device. text is false for a frame the protocol does not use
 	// (a binary WebSocket frame). An error ends the session; an error whose Timeout() is true (net.Error) reads as
@@ -40,6 +40,31 @@ type EdgeWire interface {
 // connection is being replaced by this one. The MQTT broker waits for it before its own client takeover.
 type EdgeWireRegistrar interface {
 	EdgeRegistered()
+}
+
+// EdgeWireSession is an optional EdgeWire extension for a wire that speaks for the device (the adapter wire of
+// relay/edgemqtt, reliability spec 14.1). EdgeSessionStarted is called once, before the first ReadFrame.
+type EdgeWireSession interface {
+	EdgeSessionStarted(h EdgeSessionHandle)
+}
+
+// EdgeSessionHandle lets such a wire end a command with an outcome no v2 frame carries.
+type EdgeSessionHandle struct{ ec *edgeConn }
+
+// CommandUnknown ends command id unknown with reason (EdgeUnknownNotConfirmable or EdgeUnknownNoAck): a waiting
+// SendEdgeCommand gets that answer (the router reports it); when nobody waits, the relay reports no_answer itself.
+func (h EdgeSessionHandle) CommandUnknown(id string, seq int64, reason, msg string) {
+	ec := h.ec
+	if ec == nil || id == "" {
+		return
+	}
+	if seq == 0 {
+		seq = ec.seqOf(id)
+	}
+	if ec.deliver(id, EdgeCommandResult{ID: id, Status: EdgeCommandUnknown, UnknownReason: reason, Error: msg}) {
+		return
+	}
+	ec.report(EdgeCommandReport{ID: id, Seq: seq, Report: EdgeReportNoAnswer, UnknownReason: reason, Error: msg}, "adapter")
 }
 
 // wsEdgeWire is the WebSocket wire. gorilla/websocket allows one writer at a time, so writes take one lock and

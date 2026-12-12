@@ -1,0 +1,45 @@
+{
+  "name": "tasmota_switch",
+  "version": 1,
+  "title": "Tasmota relay",
+  "for": "Tasmota relays (ESP32 builds; ESP8266 only when self-compiled with USE_MQTT_TLS)",
+  "vars": {
+    "relay": {"type": "integer", "default": 1, "minimum": 1, "maximum": 8, "description": "Relay number (POWER<n>)"},
+    "relays": {"type": "integer", "default": 1, "minimum": 1, "maximum": 8, "description": "How many relays the device has"}
+  },
+  "computed": {
+    "power": {"if": {"relays": 1}, "then": "POWER", "else": "POWER{relay}"}
+  },
+  "settings": {
+    "format": "text",
+    "title": "Type into the Tasmota console",
+    "value": "Backlog MqttHost {mqtt_host}; MqttPort {mqtt_port}; MqttUser {endpoint_id}; MqttPassword {key}; MqttClient {endpoint_id}; FullTopic edge/ext/{endpoint_id}/%prefix%/; SetOption103 1; SetOption132 0",
+    "notes": [
+      "SetOption103 1 turns TLS on; SetOption132 0 checks the server against the built-in Amazon Root CA 1.",
+      "Precompiled ESP8266 builds have no TLS and cannot connect."
+    ]
+  },
+  "mapping": {
+    "v": 1,
+    "online": {"topic": "{base}/tele/LWT", "online": "Online", "offline": "Offline"},
+    "on_connect": [{"topic": "{base}/cmnd/STATE", "text": ""}],
+    "resources": {
+      "relay{relay}": {
+        "name": "Relay {relay}",
+        "state_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}},
+        "state": [
+          {"topic": "{base}/stat/RESULT", "set": {"on": {"path": "$.{power}", "type": "boolean"}}, "merge": true},
+          {"topic": "{base}/stat/{power}", "set": {"on": {"path": "$text", "type": "boolean"}}, "merge": true},
+          {"topic": "{base}/tele/STATE", "set": {"on": {"path": "$.{power}", "type": "boolean"}}, "merge": true}
+        ],
+        "commands": {
+          "set": {"description": "Turn the relay on or off", "class": "undoable", "delivery": "desired_state",
+                  "input_schema": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"], "additionalProperties": false},
+                  "publish": {"topic": "{base}/cmnd/{power}", "text": "{args.on|ONOFF}"},
+                  "confirm_by": {"state": {"field": "on", "equals": "{args.on}"}},
+                  "timeout_s": 10}
+        }
+      }
+    }
+  }
+}

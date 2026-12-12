@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // RouterEnv is relay configuration for the go-connectors router process.
@@ -42,6 +43,13 @@ type RouterEnv struct {
 	// listener for a TLS-terminating network load balancer (never expose it directly).
 	EdgeMQTTWebSocket bool
 	EdgeMQTTAddr      string
+
+	// Edge reliability (0 = the defaults): RELAY_EDGE_DRAIN_WINDOW_S is the drain's in-flight window in seconds
+	// (default 10, at most 20), RELAY_EDGE_RECONNECT_SPREAD_S the spread of the reconnect hints in close frames
+	// (default 20), RELAY_EDGE_REPLAY_PER_S the server-wide replayed-record rate (default 500).
+	EdgeDrainWindowS     int
+	EdgeReconnectSpreadS int
+	EdgeReplayPerSecond  int
 }
 
 // UserJWTFromEnv reads the settings for verifying an IDE user's platform access token on harness connect:
@@ -78,6 +86,10 @@ func LoadRouterEnv() RouterEnv {
 
 		EdgeMQTTWebSocket: boolEnv("RELAY_EDGE_MQTT_WEBSOCKET"),
 		EdgeMQTTAddr:      strings.TrimSpace(os.Getenv("RELAY_EDGE_MQTT_ADDR")),
+
+		EdgeDrainWindowS:     positiveIntEnv("RELAY_EDGE_DRAIN_WINDOW_S"),
+		EdgeReconnectSpreadS: positiveIntEnv("RELAY_EDGE_RECONNECT_SPREAD_S"),
+		EdgeReplayPerSecond:  positiveIntEnv("RELAY_EDGE_REPLAY_PER_S"),
 	}
 	warnDeprecatedRouterEnv()
 	return env
@@ -93,6 +105,10 @@ func ServerConfigFromEnv() ServerConfig {
 		EdgeMCPConcurrency: env.EdgeMCPConcurrency,
 		EdgeMQTTWebSocket:  env.EdgeMQTTWebSocket,
 		EdgeMQTTAddr:       env.EdgeMQTTAddr,
+
+		EdgeDrainWindow:     time.Duration(env.EdgeDrainWindowS) * time.Second,
+		EdgeReconnectSpread: time.Duration(env.EdgeReconnectSpreadS) * time.Second,
+		EdgeReplayPerSecond: env.EdgeReplayPerSecond,
 	}
 	if env.OrchestratorURL != "" {
 		cfg.OrchestratorCallback = NewOrchestratorCallback(env.OrchestratorURL, env.InternalToken)

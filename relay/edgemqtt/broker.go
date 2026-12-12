@@ -1,6 +1,7 @@
 // Package edgemqtt is the Edge MQTT transport (Phase 4 part A, monorepo docs/architecture/EDGE_PHASE4_SPEC.md):
 // an MQTT broker (mochi-mqtt server v2) embedded in the router. A device connects with a standard MQTT client
-// instead of a WebSocket and speaks the same v1 frames:
+// instead of a WebSocket and speaks the same frames (protocol v2 since the reliability spec; the topics keep
+// edge/v1, which names the topic layout, not the frame version):
 //
 //   - CONNECT: client id = the endpoint id, password = the endpoint key (are_…), username ignored. The key is
 //     checked with relay.Server.VerifyEdgeKey (same 60 s cache, fail closed). A bad key is refused "not
@@ -18,6 +19,17 @@
 //
 // Each MQTT client is one relay.EdgeWire served by relay.Server.ServeEdgeWire: the same session, limits, connection
 // registry, commands, events, state and close routes as /v1/edge/connect.
+//
+// Adapted endpoints (reliability spec section 14, protocol "adapted" in the verify answer) are third-party devices
+// (Shelly, Tasmota, generic MQTT) that the relay's adapter speaks for (adapter.go, package relay/edgeadapt):
+//
+//   - CONNECT: username = the endpoint id, password = the endpoint key, client id anything up to 128 characters
+//     (the broker rewrites it to the endpoint id, so a takeover replaces only the same endpoint's session).
+//   - Topics: everything under edge/ext/{endpoint_id}/, wildcard filters included when they stay inside. A publish
+//     outside is dropped (counted, logged once a minute), never disconnected; a subscription outside is granted at
+//     QoS 0 and never delivered to. Retained publishes are accepted and read as current state, never stored. The
+//     will is kept only for the adapter to read "offline"; it is never published.
+//   - An adapted endpoint can never use edge/v1/..., and a native endpoint never edge/ext/....
 package edgemqtt
 
 import (
@@ -84,7 +96,7 @@ type Broker struct {
 	ws    *wsListener
 
 	mu      sync.Mutex
-	pending map[*mqtt.Client]relay.EdgeIdentity // verified in OnConnect, waiting for the session
+	pending map[*mqtt.Client]pendingLogin // verified in OnConnect, waiting for the session
 	wires   map[*mqtt.Client]*wire
 	current map[string]*wire // endpoint id -> the newest wire
 }
@@ -107,8 +119,11 @@ func New(srv *relay.Server, opts Options) (*Broker, error) {
 	caps := mqtt.NewDefaultServerCapabilities()
 	caps.MaximumPacketSize = MaxPacketBytes
 	caps.MaximumQos = 1
-	caps.RetainAvailable = 0
-	caps.WildcardSubAvailable = 0
+	// Retain is "available" only so mochi accepts a retained will at CONNECT (Tasmota's and Shelly's LWT are
+	// retained). Nothing is ever stored: every client publish is ignored by OnPublish (pk.Ignore skips the retained
+	// store), native retained publishes are refused in OnPacketRead, and wills are cleared in OnConnect.
+	caps.RetainAvailable = 1
+	caps.WildcardSubAvailable = 1 // adapted devices subscribe with wildcards inside their space; native ACLs refuse them
 	caps.SharedSubAvailable = 0
 	caps.SubIDAvailable = 0
 	caps.TopicAliasMaximum = 0
@@ -117,7 +132,7 @@ func New(srv *relay.Server, opts Options) (*Broker, error) {
 	caps.ReceiveMaximum = 64
 	caps.MinimumProtocolVersion = 4 // 3.1.1
 	mq := mqtt.New(&mqtt.Options{Capabilities: caps, Logger: logger, SysTopicResendInterval: 3600})
-	b := &Broker{relay: srv, mq: mq, pending: map[*mqtt.Client]relay.EdgeIdentity{}, wires: map[*mqtt.Client]*wire{}, current: map[string]*wire{}}
+	b := &Broker{relay: srv, mq: mq, pending: map[*mqtt.Client]pendingLogin{}, wires: map[*mqtt.Client]*wire{}, current: map[string]*wire{}}
 	if err := mq.AddHook(&hook{b: b}, nil); err != nil {
 		return nil, err
 	}
@@ -138,8 +153,8 @@ func New(srv *relay.Server, opts Options) (*Broker, error) {
 // Start starts the listeners. It returns at once.
 func (b *Broker) Start() error { return b.mq.Serve() }
 
-// Close stops the listeners and drops every MQTT client. Close edge sessions politely first
-// (relay.Server.CloseAllEdge) when the router stops.
+// Close stops the listeners and drops every MQTT client. When the router stops, drain the relay first
+// (relay.Server.Drain): it closes every edge session politely, MQTT ones included, and refuses new CONNECTs.
 func (b *Broker) Close() error { return b.mq.Close() }
 
 // Handler serves MQTT over WebSocket; nil when Options.WebSocket is off.
@@ -177,18 +192,18 @@ func Attach(srv *relay.Server) (*Broker, error) {
 // ---------------------------------------------------------------------------------------------------------------
 // Client bookkeeping.
 
-func (b *Broker) setPending(cl *mqtt.Client, id relay.EdgeIdentity) {
+func (b *Broker) setPending(cl *mqtt.Client, p pendingLogin) {
 	b.mu.Lock()
-	b.pending[cl] = id
+	b.pending[cl] = p
 	b.mu.Unlock()
 }
 
-func (b *Broker) takePending(cl *mqtt.Client) (relay.EdgeIdentity, bool) {
+func (b *Broker) takePending(cl *mqtt.Client) (pendingLogin, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	id, ok := b.pending[cl]
+	p, ok := b.pending[cl]
 	delete(b.pending, cl)
-	return id, ok
+	return p, ok
 }
 
 func (b *Broker) isPending(cl *mqtt.Client) bool {
@@ -208,8 +223,12 @@ func (b *Broker) wireOf(cl *mqtt.Client) *wire {
 // session, so the endpoint's previous connection is replaced by the relay (it gets the close frame "replaced") and
 // never reports offline; and, on a takeover, until the previous MQTT client has had its close frame and gone, so
 // the broker's own takeover finds nothing left to cut short.
-func (b *Broker) startSession(cl *mqtt.Client, id relay.EdgeIdentity) {
+func (b *Broker) startSession(cl *mqtt.Client, p pendingLogin) {
+	id := p.id
 	w := newWire(b, cl, id.EndpointID)
+	if p.mapping != nil {
+		w.ad = newAdapter(w, p.mapping, p.will)
+	}
 	b.mu.Lock()
 	old := b.current[id.EndpointID]
 	b.current[id.EndpointID] = w
@@ -253,6 +272,9 @@ func (b *Broker) dropClient(cl *mqtt.Client, cause error) {
 	}
 	b.mu.Unlock()
 	if w != nil {
+		if w.ad != nil {
+			w.ad.disconnected(cause)
+		}
 		w.end(endError(cause))
 	}
 }
