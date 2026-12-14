@@ -35,6 +35,13 @@ type EdgeWire interface {
 	Transport() string
 }
 
+// EdgeBinaryWire is an optional EdgeWire extension for a transport that tells text from binary frames (WebSocket):
+// a compact session's frames go out with WriteBinaryFrame. A wire without it carries compact frames with
+// WriteFrame (MQTT payloads are bytes).
+type EdgeBinaryWire interface {
+	WriteBinaryFrame(b []byte) error
+}
+
 // EdgeWireRegistrar is an optional EdgeWire extension. EdgeRegistered is called once, when the session is in the
 // connection table (and claimed in the registry) and before it reads a frame: from then on the endpoint's previous
 // connection is being replaced by this one. The MQTT broker waits for it before its own client takeover.
@@ -86,6 +93,15 @@ func (w *wsEdgeWire) WriteFrame(b []byte) error {
 	defer w.mu.Unlock()
 	_ = w.ws.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
 	return w.ws.WriteMessage(websocket.TextMessage, b)
+}
+
+// WriteBinaryFrame sends one binary frame (a compact codec session, monorepo docs/architecture/
+// EDGE_COMPACT_PROTOCOL_SPEC.md section 3).
+func (w *wsEdgeWire) WriteBinaryFrame(b []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.ws.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
+	return w.ws.WriteMessage(websocket.BinaryMessage, b)
 }
 
 func (w *wsEdgeWire) SendClose(reason string) {

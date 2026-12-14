@@ -46,7 +46,6 @@ func TestEdgeHostClientConformance(t *testing.T) {
 	b := newFakeEdgeBackend()
 	b.keys = map[string]EdgeIdentity{key: {EndpointID: "ep_conformance", TenantID: "t1", Status: "active"}}
 	srv, ts := newEdgeServer(t, b)
-	srv.edgePing = 2 * time.Second
 	_, port, _ := net.SplitHostPort(strings.TrimPrefix(ts.URL, "http://"))
 
 	var out lockedBuffer

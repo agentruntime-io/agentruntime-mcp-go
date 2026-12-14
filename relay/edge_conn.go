@@ -21,6 +21,8 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
+
+	"github.com/agentruntime-io/agentruntime-mcp-go/relay/edgecodec"
 )
 
 // edgeReadLimit is the largest frame read at all. Frames above EdgeMaxFrameBytes and up to this size are answered
@@ -62,6 +64,9 @@ type edgeWelcomeFrame struct {
 	RecheckMore bool                         `json:"recheck_more,omitempty"`
 	JournalAck  []int64                      `json:"journal_ack,omitempty"`
 	Queued      int                          `json:"queued"`
+	// HeartbeatS is the heartbeat the relay applied (compact protocol spec 5): the device pings after that long
+	// without a frame.
+	HeartbeatS int `json:"heartbeat_s"`
 }
 
 type edgeDesiredFrame struct {
@@ -274,7 +279,23 @@ type edgeConn struct {
 	storage    json.RawMessage
 	recheck    *edgeRecheckState // the recheck frame waiting for answers (edge_reliability.go)
 	batch      edgeBatch         // outbox records waiting for the next Events call (edge_reliability.go)
+
+	// Compact protocol (EDGE_COMPACT_PROTOCOL_SPEC.md sections 4, 5): the codec the first frame picked (codecState
+	// 0 undecided, 1 JSON, 2 compact; codec is the compact session's state), the applied heartbeat (0 before the
+	// first welcome), the device's largest frame (hello max_rx, 0 = unknown) and the session's command signatures
+	// ("<resource key>/<command>" -> sig).
+	codecState atomic.Int32
+	codec      atomic.Pointer[edgecodec.Session]
+	heartbeat  time.Duration
+	maxRx      int
+	sigs       map[string]string
 }
+
+const (
+	edgeCodecUndecided int32 = iota
+	edgeCodecIsJSON
+	edgeCodecIsCompact
+)
 
 func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
 	ep := EdgeEndpoint{TenantID: id.TenantID, EndpointID: id.EndpointID, ProjectID: id.ProjectID}
@@ -287,6 +308,25 @@ func newEdgeConn(s *Server, wire EdgeWire, id EdgeIdentity) *edgeConn {
 		stages: map[string]string{}, sent: map[string]int64{},
 		keySlot: id.KeySlot, connectedAt: time.Now()}
 	ec.mcpLimit.Store(EdgeMaxFrameBytes)
+	// Every outbound frame is written as a protocol v2 JSON frame; a compact session encodes it on the way out.
+	sendJSON := base.Send
+	base.Send = func(b []byte) error {
+		cs := ec.codec.Load()
+		if cs == nil {
+			return sendJSON(b)
+		}
+		frames, err := cs.Encode(b)
+		if err != nil {
+			log.Printf("relay: edge endpoint %s: frame not encoded for the compact codec: %v", ec.ep.EndpointID, err)
+			return err
+		}
+		for _, f := range frames {
+			if err := ec.writeBinary(f); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	// Until the device's hello is answered, the verify answer's accepted resources are the ones known.
 	kept, _ := ec.transportResources(id.Resources)
 	ec.setResources(kept)
@@ -340,11 +380,8 @@ func (ec *edgeConn) mcpResourceKey(resourceID string) (string, bool) {
 	return key, r != nil && r.r.ResourceType == EdgeResourceMCPServer
 }
 
-func (s *Server) edgeTiming() (ping, stale, hello time.Duration) {
-	ping, stale, hello = s.edgePing, s.edgeStale, s.edgeHelloWait
-	if ping <= 0 {
-		ping = edgeDefaultPing
-	}
+func (s *Server) edgeTiming() (stale, hello time.Duration) {
+	stale, hello = s.edgeStale, s.edgeHelloWait
 	if stale <= 0 {
 		stale = edgeDefaultStaleAfter
 	}
@@ -353,6 +390,60 @@ func (s *Server) edgeTiming() (ping, stale, hello time.Duration) {
 	}
 	return
 }
+
+// edgeHeartbeat applies a hello's heartbeat_s (0: the default) within the server's limits (compact protocol spec 5).
+func (s *Server) edgeHeartbeat(askedS int64) time.Duration {
+	def, lo, hi := s.Config.EdgeHeartbeatDefault, s.Config.EdgeHeartbeatMin, s.Config.EdgeHeartbeatMax
+	if def <= 0 {
+		def = EdgeHeartbeatDefault
+	}
+	if lo <= 0 {
+		lo = EdgeHeartbeatMin
+	}
+	if hi <= 0 {
+		hi = EdgeHeartbeatMax
+	}
+	if hi < lo {
+		hi = lo
+	}
+	h := def
+	if askedS > 0 {
+		h = time.Duration(askedS) * time.Second
+	}
+	return min(max(h, lo), hi)
+}
+
+// silence is how long the connection may stay silent before it is dropped: the test override, else 2H + 30 s once a
+// welcome applied a heartbeat, else the stale window before the first welcome.
+func (ec *edgeConn) silence(staleAfter time.Duration) time.Duration {
+	if ec.s.edgeStale > 0 {
+		return ec.s.edgeStale
+	}
+	ec.mu.Lock()
+	h := ec.heartbeat
+	ec.mu.Unlock()
+	if h > 0 {
+		return 2*h + edgeHeartbeatSlack
+	}
+	return staleAfter
+}
+
+// writeBinary writes one compact frame; a failed write closes the session (as the JSON path does).
+func (ec *edgeConn) writeBinary(f []byte) error {
+	var err error
+	if bw, ok := ec.wire.(EdgeBinaryWire); ok {
+		err = bw.WriteBinaryFrame(f)
+	} else {
+		err = ec.wire.WriteFrame(f)
+	}
+	if err != nil {
+		ec.base.Close()
+	}
+	return err
+}
+
+// compact reports whether the session uses the compact codec.
+func (ec *edgeConn) compact() bool { return ec.codecState.Load() == edgeCodecIsCompact }
 
 // runEdgeSession serves one verified device connection until it ends.
 func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
@@ -370,11 +461,8 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 	}
 	log.Printf("relay: edge endpoint %s connected (tenant=%s)", ec.ep.EndpointID, ec.ep.TenantID)
 	go ec.runJobs()
-	pingEvery, staleAfter, helloWait := s.edgeTiming()
-	stopPing := make(chan struct{})
-	if !wire.OwnsKeepalive() {
-		go ec.pinger(pingEvery, stopPing)
-	}
+	// The device pings (compact protocol spec 5): the relay only answers and drops a silent connection.
+	staleAfter, helloWait := s.edgeTiming()
 	helloTimer := time.AfterFunc(helloWait, func() {
 		if ec.isReady() {
 			return
@@ -388,7 +476,6 @@ func (s *Server) runEdgeSession(wire EdgeWire, id EdgeIdentity) {
 	close(ec.done)
 
 	helloTimer.Stop()
-	close(stopPing)
 	ec.markClosed(EdgeUnknownConnectionLost, "the connection dropped after the command was sent")
 	ec.stopRecheck()
 	ec.flushBatch() // records read before the end still reach the backend; their acks go nowhere, so they come again
@@ -421,7 +508,7 @@ func (ec *edgeConn) readLoop(staleAfter time.Duration) string {
 	deadlines := !ec.wire.OwnsKeepalive()
 	ec.wire.SetReadLimit(edgeReadLimit)
 	if deadlines {
-		_ = ec.wire.SetReadDeadline(time.Now().Add(staleAfter))
+		_ = ec.wire.SetReadDeadline(time.Now().Add(ec.silence(staleAfter)))
 	}
 	for {
 		data, text, err := ec.wire.ReadFrame()
@@ -434,34 +521,17 @@ func (ec *edgeConn) readLoop(staleAfter time.Duration) string {
 			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
-				log.Printf("relay: edge endpoint %s sent nothing for %s; evicting", ec.ep.EndpointID, staleAfter)
+				log.Printf("relay: edge endpoint %s sent nothing for %s; evicting", ec.ep.EndpointID, ec.silence(staleAfter))
 				return "heartbeat_timeout"
 			}
 			return "disconnect"
 		}
 		now := time.Now()
 		if deadlines {
-			_ = ec.wire.SetReadDeadline(now.Add(staleAfter))
+			_ = ec.wire.SetReadDeadline(now.Add(ec.silence(staleAfter)))
 		}
 		ec.handleFrame(text, data, now)
 		ec.maybeReportSeen(now)
-	}
-}
-
-func (ec *edgeConn) pinger(every time.Duration, stop <-chan struct{}) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	n := 0
-	for {
-		select {
-		case <-stop:
-			return
-		case <-t.C:
-		}
-		n++
-		if err := ec.base.Send(mustJSON(edgeSimpleFrame{V: EdgeProtocolVersion, Type: "ping", ID: fmt.Sprintf("p%d", n)})); err != nil {
-			return
-		}
 	}
 }
 
@@ -672,8 +742,33 @@ func isJSONObject(raw json.RawMessage) bool {
 }
 
 func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
+	// The first frame picks the codec (compact protocol spec 4): a binary hello is compact, anything else JSON.
+	if ec.codecState.Load() == edgeCodecUndecided {
+		if !text && edgecodec.Opcode(data) == edgecodec.OpHello {
+			ec.codec.Store(edgecodec.NewSession())
+			ec.codecState.Store(edgeCodecIsCompact)
+		} else {
+			ec.codecState.Store(edgeCodecIsJSON)
+		}
+	}
+	if ec.compact() {
+		if text {
+			ec.sendError("invalid_frame", "this connection uses the compact codec: binary frames only", "", "text")
+			return
+		}
+		js, err := ec.codec.Load().Decode(data)
+		if err != nil {
+			ec.sendError("invalid_frame", err.Error(), "", "compact")
+			if edgecodec.Opcode(data) == edgecodec.OpHello {
+				ec.setCloseReason("protocol_error")
+				ec.base.Close()
+			}
+			return
+		}
+		data, text = js, true
+	}
 	if !text {
-		ec.sendError("unsupported_frame", "the protocol uses text frames only", "", "binary")
+		ec.sendError("unsupported_frame", "a JSON connection uses text frames only", "", "binary")
 		return
 	}
 	if len(data) > EdgeMaxFrameBytes && !ec.largeMCPResponse(data) {
@@ -788,9 +883,34 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 		return
 	}
 	caps := m["capabilities"]
-	if !isJSONObject(caps) {
-		ec.sendError("invalid_hello", "capabilities must be the capability document (a JSON object)", id, "hello")
+	var profile *EdgeProfileRef
+	if !absentJSON(m["profile"]) {
+		profile = &EdgeProfileRef{}
+		if json.Unmarshal(m["profile"], profile) != nil || profile.Number <= 0 || profile.Version <= 0 || len(profile.Hash) != 16 {
+			ec.sendError("invalid_hello", `profile must be {"number", "version", "hash": 16 hex characters}`, id, "hello")
+			return
+		}
+	}
+	switch {
+	case profile != nil && !absentJSON(caps):
+		ec.sendError("invalid_hello", "a hello carries a profile or capabilities, not both", id, "hello")
 		return
+	case profile == nil && !isJSONObject(caps):
+		ec.sendError("invalid_hello", "capabilities must be the capability document (a JSON object), or send a profile", id, "hello")
+		return
+	case profile != nil:
+		caps = nil
+	}
+	askedHB, _, hbok := rawInt(m["heartbeat_s"], 0, 3600)
+	maxRx, _, rxok := rawInt(m["max_rx"], 0, 1<<20)
+	if !hbok || !rxok {
+		ec.sendError("invalid_hello", "heartbeat_s and max_rx must be whole numbers", id, "hello")
+		return
+	}
+	heartbeat := ec.s.edgeHeartbeat(askedHB)
+	codec := EdgeCodecJSON
+	if ec.compact() {
+		codec = EdgeCodecCompact
 	}
 	device, features, derr := parseEdgeDevice(m["device"])
 	if derr != nil {
@@ -813,7 +933,7 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 	ec.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), edgeBackendTimeout)
 	w, err := backend.Announce(ctx, ec.ep, EdgeAnnouncement{FirmwareVersion: fw, Capabilities: caps, Device: device, KeySlot: slot,
-		ConnectedAt: ec.edgeConnectedAt(), OTAResult: otaResult})
+		ConnectedAt: ec.edgeConnectedAt(), OTAResult: otaResult, Profile: profile, Codec: codec, HeartbeatS: int(heartbeat / time.Second)})
 	cancel()
 	var refusal *EdgeRefusal
 	if errors.As(err, &refusal) {
@@ -834,7 +954,35 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 		ec.base.Close()
 		return
 	}
+	// The session's numbering: control's, else the hello's document in its own order (a dynamic hello).
+	table := w.Wire
+	if table == nil && caps != nil {
+		table, _ = edgecodec.DynamicTable(caps)
+	}
+	if table == nil && ec.compact() {
+		log.Printf("relay: edge endpoint %s: the announce answer has no wire table for a profile hello", ec.ep.EndpointID)
+		ec.sendError("unavailable", "the platform cannot number this profile now; reconnect later", id, "")
+		ec.setCloseReason("announce_failed")
+		ec.base.Close()
+		return
+	}
+	if cs := ec.codec.Load(); cs != nil {
+		cs.SetTable(table)
+	}
+	sigs := map[string]string{}
+	if table != nil {
+		for _, r := range table.Resources {
+			for _, c := range r.Commands {
+				if c.Sig != "" {
+					sigs[r.Key+"/"+c.Name] = c.Sig
+				}
+			}
+		}
+	}
 	ec.mu.Lock()
+	ec.sigs = sigs
+	ec.heartbeat = heartbeat
+	ec.maxRx = int(maxRx)
 	ec.fw = fw
 	ec.features = features
 	ec.boot = dv.Boot
@@ -926,14 +1074,17 @@ func (ec *edgeConn) applyWelcome(w EdgeWelcome, announce bool) error {
 		ec.epoch, ec.generation = w.Epoch, w.Generation
 	}
 	epoch, generation := ec.epoch, ec.generation
+	heartbeatS := int(ec.heartbeat / time.Second)
 	ec.mu.Unlock()
 	frame := edgeWelcomeFrame{V: EdgeProtocolVersion, Type: "welcome", EndpointID: ec.ep.EndpointID, Epoch: epoch, Generation: generation,
-		Accepted: accepted, Pending: pending, Unavailable: w.Unavailable, Limits: ec.welcomeLimits(), Queued: max(w.Queued, 0)}
+		Accepted: accepted, Pending: pending, Unavailable: w.Unavailable, Limits: ec.welcomeLimits(), Queued: max(w.Queued, 0),
+		HeartbeatS: heartbeatS}
 	var recheck []EdgeRecheck
 	if announce {
-		recheck = cleanRecheck(w.Recheck)
-		frame.Recheck, frame.RecheckMore = recheck, w.RecheckMore && len(recheck) > 0
-		frame.JournalAck = w.JournalAck
+		var cut bool
+		recheck, cut = ec.fitRecheck(cleanRecheck(w.Recheck), len(w.JournalAck))
+		frame.Recheck, frame.RecheckMore = recheck, (w.RecheckMore || cut) && len(recheck) > 0
+		frame.JournalAck = ec.fitJournalAck(w.JournalAck)
 		if len(recheck) > 0 {
 			ec.trackRecheck(recheck, frame.RecheckMore, false) // before the frame goes out: the answers may come at once
 		}
@@ -1108,7 +1259,9 @@ func (ec *edgeConn) onAck(m map[string]json.RawMessage, id string) {
 	status, _ := rawString(m["status"])
 	replayed, ok1 := rawBool(m["replayed"])
 	recorded, ok2 := rawOptBool(m["recorded"])
-	if id == "" || (status != EdgeCommandDone && status != EdgeCommandFailed) || !ok1 || !ok2 {
+	// A compact device names the attempt only (spec 3.2): with no id the seq says which, and the backend resolves it.
+	frameSeq, _, _ := rawInt(m["seq"], 0, 1<<62)
+	if (id == "" && frameSeq <= 0) || (status != EdgeCommandDone && status != EdgeCommandFailed) || !ok1 || !ok2 {
 		ec.sendError("invalid_ack", "an ack needs the command's id and status done or failed; replayed and recorded are booleans", id, "ack")
 		return
 	}
@@ -1122,6 +1275,10 @@ func (ec *edgeConn) onAck(m map[string]json.RawMessage, id string) {
 		} else {
 			res.Error = string(raw)
 		}
+	}
+	if id == "" {
+		ec.report(EdgeCommandReport{Seq: frameSeq, Report: status, Result: res.Result, Error: res.Error, Recorded: recorded}, "ack")
+		return
 	}
 	seq := ec.seqOf(id) // before the recheck frame that may name it is done
 	ec.recheckAnswered(id)
@@ -1140,8 +1297,13 @@ func (ec *edgeConn) onStage(m map[string]json.RawMessage, id string) {
 		return
 	}
 	stage, ok := rawString(m["stage"])
-	if id == "" || !ok || (stage != EdgeStageReceived && stage != EdgeStageExecuting) {
+	frameSeq, _, _ := rawInt(m["seq"], 0, 1<<62)
+	if (id == "" && frameSeq <= 0) || !ok || (stage != EdgeStageReceived && stage != EdgeStageExecuting) {
 		ec.sendError("invalid_stage", "a stage frame needs the command's id and stage received or executing", id, "stage")
+		return
+	}
+	if id == "" {
+		ec.report(EdgeCommandReport{Seq: frameSeq, Report: stage}, "stage")
 		return
 	}
 	ec.mu.Lock()
@@ -1160,6 +1322,10 @@ func (ec *edgeConn) onStage(m map[string]json.RawMessage, id string) {
 func (ec *edgeConn) onDeviceError(m map[string]json.RawMessage, id string) {
 	code, _ := rawString(m["code"])
 	msg, _ := rawString(m["message"])
+	if frameSeq, _, _ := rawInt(m["seq"], 0, 1<<62); id == "" && frameSeq > 0 && edgeDeviceRefusals[code] {
+		ec.report(EdgeCommandReport{Seq: frameSeq, Report: EdgeReportRefused, Code: code, Error: msg}, "refusal")
+		return
+	}
 	if id != "" && edgeDeviceRefusals[code] {
 		seq := ec.seqOf(id)
 		ec.recheckAnswered(id)
@@ -1285,6 +1451,13 @@ func (ec *edgeConn) sendCommand(ctx context.Context, cmd EdgeCommand) EdgeComman
 	if _, ok := r.r.Capabilities.Commands[cmd.Command]; !ok {
 		ec.mu.Unlock()
 		return fail("unknown_command", "the command is not accepted for this resource")
+	}
+	// Compact protocol spec 2.6: a command authorized against another meaning of it (the firmware changed) is not
+	// sent.
+	if sig := ec.sigs[key+"/"+cmd.Command]; cmd.Sig != "" && sig != "" && sig != cmd.Sig {
+		ec.mu.Unlock()
+		return EdgeCommandResult{ID: cmd.ID, Status: EdgeCommandFailed, Code: EdgeCodeIncompatibleProfile, NotExecuted: true,
+			Error: "the device's firmware changed this command since it was authorized; nothing was sent"}
 	}
 	if cmd.TTL > 0 && ttl < edgeMinAdmission {
 		ec.mu.Unlock()

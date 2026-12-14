@@ -25,6 +25,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+
+	"github.com/agentruntime-io/agentruntime-mcp-go/relay/edgecodec"
 )
 
 const (
@@ -196,10 +198,42 @@ type EdgeEventSpec struct {
 	PayloadSchema json.RawMessage `json:"payload_schema,omitempty"`
 }
 
+// EdgeProfileRef is a hello's profile reference (compact protocol spec 2.5): number, version and the first 8 bytes
+// of the wire hash as 16 hex characters.
+type EdgeProfileRef struct {
+	Number  int64  `json:"number"`
+	Version int    `json:"version"`
+	Hash    string `json:"hash"`
+}
+
+// EdgeCodeIncompatibleProfile: a command authorized against a meaning of it the device's current firmware does not
+// have (signatures differ, compact protocol spec 2.6). Not sent; not executed.
+const EdgeCodeIncompatibleProfile = "incompatible_profile"
+
+// Session codecs (compact protocol spec 4): the hello's form picks one for the whole connection.
+const (
+	EdgeCodecJSON    = "json"
+	EdgeCodecCompact = "compact"
+)
+
+// Heartbeat (compact protocol spec 5): the device pings when it has received nothing for H; the relay applies the
+// hello's heartbeat_s within these limits (ServerConfig overrides them) and drops a connection silent for 2H + 30 s.
+const (
+	EdgeHeartbeatDefault = 120 * time.Second
+	EdgeHeartbeatMin     = 30 * time.Second
+	EdgeHeartbeatMax     = 240 * time.Second
+	edgeHeartbeatSlack   = 30 * time.Second
+)
+
 // EdgeAnnouncement is what a device's hello carries.
 type EdgeAnnouncement struct {
 	FirmwareVersion string
-	Capabilities    json.RawMessage // the capability document, as the device sent it
+	Capabilities    json.RawMessage // the capability document, as the device sent it (nil with a profile)
+	// Profile is the hello's profile reference instead of a capability document (compact protocol spec 2.5); control
+	// expands it. Codec and HeartbeatS are the session's codec and the heartbeat the relay applied.
+	Profile    *EdgeProfileRef
+	Codec      string
+	HeartbeatS int
 	// Phase 5: Device is the hello's device block as sent ({hardware_id, lib, features, ota}; nil without one).
 	// KeySlot is the verify answer's key_slot for the key this connection used, ConnectedAt when the relay accepted
 	// the connection: control reads a device that comes back with its old key after a rekey from the two.
@@ -250,6 +284,10 @@ type EdgeWelcome struct {
 	// Rekey (Phase 5 part D, announce answers only) is a new key the relay sends in a rekey frame right after the
 	// welcome. Ignored in a pushed welcome.
 	Rekey *EdgeRekey `json:"rekey,omitempty"`
+	// Wire is the session's numbering (compact protocol spec 2.6, announce answers only): the profile's, or the
+	// announced document's order. A compact session encodes with it; every session checks command signatures with
+	// it. Without one (an older control) the relay numbers the hello's capability document itself.
+	Wire *edgecodec.Table `json:"wire,omitempty"`
 	// OTA (Phase 5 part C, announce answers only) is an offer the relay sends in an ota frame right after the
 	// welcome: the "ota" frame without "v" (edge_ota.go). Not sent when Rekey is (the rekey closes the socket; the
 	// platform offers again on the next connect). Ignored in a pushed welcome.
@@ -558,6 +596,10 @@ type EdgeCommand struct {
 	Journal bool   `json:",omitempty"`
 	Order   string `json:",omitempty"`
 	TTL     time.Duration
+	// Sig is the command's signature when it was authorized (control's command_sig, 16 hex characters; compact
+	// protocol spec 2.6). When the session's signature for the command differs, the device's firmware changed what
+	// the command means: it is not sent (failed, code incompatible_profile, not executed). Empty: not checked.
+	Sig string `json:",omitempty"`
 }
 
 // EdgeCommandResult is the device's answer, or why there is none.
