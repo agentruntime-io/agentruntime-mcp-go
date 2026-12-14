@@ -50,6 +50,11 @@ type RouterEnv struct {
 	EdgeDrainWindowS     int
 	EdgeReconnectSpreadS int
 	EdgeReplayPerSecond  int
+	// Edge heartbeat limits in seconds (0 = the defaults 120, 30 and 240): RELAY_EDGE_HEARTBEAT_DEFAULT_S,
+	// RELAY_EDGE_HEARTBEAT_MIN_S, RELAY_EDGE_HEARTBEAT_MAX_S.
+	EdgeHeartbeatDefaultS int
+	EdgeHeartbeatMinS     int
+	EdgeHeartbeatMaxS     int
 }
 
 // UserJWTFromEnv reads the settings for verifying an IDE user's platform access token on harness connect:
@@ -90,6 +95,10 @@ func LoadRouterEnv() RouterEnv {
 		EdgeDrainWindowS:     positiveIntEnv("RELAY_EDGE_DRAIN_WINDOW_S"),
 		EdgeReconnectSpreadS: positiveIntEnv("RELAY_EDGE_RECONNECT_SPREAD_S"),
 		EdgeReplayPerSecond:  positiveIntEnv("RELAY_EDGE_REPLAY_PER_S"),
+
+		EdgeHeartbeatDefaultS: positiveIntEnv("RELAY_EDGE_HEARTBEAT_DEFAULT_S"),
+		EdgeHeartbeatMinS:     positiveIntEnv("RELAY_EDGE_HEARTBEAT_MIN_S"),
+		EdgeHeartbeatMaxS:     positiveIntEnv("RELAY_EDGE_HEARTBEAT_MAX_S"),
 	}
 	warnDeprecatedRouterEnv()
 	return env
@@ -109,6 +118,10 @@ func ServerConfigFromEnv() ServerConfig {
 		EdgeDrainWindow:     time.Duration(env.EdgeDrainWindowS) * time.Second,
 		EdgeReconnectSpread: time.Duration(env.EdgeReconnectSpreadS) * time.Second,
 		EdgeReplayPerSecond: env.EdgeReplayPerSecond,
+
+		EdgeHeartbeatDefault: time.Duration(env.EdgeHeartbeatDefaultS) * time.Second,
+		EdgeHeartbeatMin:     time.Duration(env.EdgeHeartbeatMinS) * time.Second,
+		EdgeHeartbeatMax:     time.Duration(env.EdgeHeartbeatMaxS) * time.Second,
 	}
 	if env.OrchestratorURL != "" {
 		cfg.OrchestratorCallback = NewOrchestratorCallback(env.OrchestratorURL, env.InternalToken)

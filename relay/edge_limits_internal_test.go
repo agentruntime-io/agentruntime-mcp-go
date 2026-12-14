@@ -18,7 +18,6 @@ func newEdgeServerWith(t *testing.T, b EdgeBackend, cfg ServerConfig) (*Server, 
 	t.Helper()
 	cfg.AuthToken, cfg.EdgeBackend = edgeTestRelayTok, b
 	srv := &Server{Hub: NewHub(), Config: cfg}
-	srv.edgePing = time.Hour
 	m := http.NewServeMux()
 	srv.RegisterRoutes(m)
 	ts := httptest.NewServer(m)
@@ -306,7 +305,7 @@ func TestEdgeWelcomePushRoute(t *testing.T) {
 	}
 	f := readFrame(t, ws)
 	got, _ := json.Marshal(f)
-	want := `{"accepted":{"local":[],"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","epoch":1,"generation":1,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":1048576,"replay_burst":50,"replay_per_s":20},"pending":{"relay1":["self_destruct"]},"queued":0,"type":"welcome","v":2}`
+	want := `{"accepted":{"local":[],"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","epoch":1,"generation":1,"heartbeat_s":120,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":1048576,"replay_burst":50,"replay_per_s":20},"pending":{"relay1":["self_destruct"]},"queued":0,"type":"welcome","v":2}`
 	if string(got) != want {
 		t.Fatalf("pushed welcome\n got %s\nwant %s (the body's limits are ignored; the hello's negotiated limit stays)", got, want)
 	}

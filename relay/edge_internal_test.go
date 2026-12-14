@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/agentruntime-io/agentruntime-mcp-go/relay/edgecodec"
 )
 
 const (
@@ -64,6 +66,10 @@ type fakeEdgeBackend struct {
 	recheckErr   error
 	health       []json.RawMessage
 	healthErr    error
+	// Compact protocol: profileDoc is the capability document a profile hello expands to, wire the announce
+	// answer's numbering (nil: none, as an older control).
+	profileDoc string
+	wire       *edgecodec.Table
 }
 
 func newFakeEdgeBackend() *fakeEdgeBackend {
@@ -103,7 +109,11 @@ func (f *fakeEdgeBackend) Announce(ctx context.Context, ep EdgeEndpoint, a EdgeA
 	var doc struct {
 		Resources []fakeDocResource `json:"resources"`
 	}
-	if err := json.Unmarshal(a.Capabilities, &doc); err != nil {
+	caps := a.Capabilities
+	if a.Profile != nil {
+		caps = json.RawMessage(f.profileDoc)
+	}
+	if err := json.Unmarshal(caps, &doc); err != nil {
 		return EdgeWelcome{}, &EdgeRefusal{Code: "invalid_capabilities", Message: err.Error()}
 	}
 	f.epoch++
@@ -112,7 +122,7 @@ func (f *fakeEdgeBackend) Announce(ctx context.Context, ep EdgeEndpoint, a EdgeA
 		gen = 1
 	}
 	w := EdgeWelcome{Pending: f.pending, Queued: f.queued, Epoch: f.epoch, Generation: gen, Recheck: f.recheck, RecheckMore: f.recheckMore,
-		JournalAck: f.journalAck, Unavailable: f.unavailable}
+		JournalAck: f.journalAck, Unavailable: f.unavailable, Wire: f.wire}
 	f.recheck, f.recheckMore = nil, false
 	for _, r := range doc.Resources {
 		w.Resources = append(w.Resources, EdgeResource{ID: "res_" + r.Key, Key: r.Key, ResourceType: r.ResourceType, Name: r.Name, Capabilities: r.EdgeCapabilities})
@@ -224,7 +234,6 @@ func (f *fakeEdgeBackend) framesSnapshot() []EdgeRecheckFrame {
 func newEdgeServer(t *testing.T, b EdgeBackend) (*Server, *httptest.Server) {
 	t.Helper()
 	srv := &Server{Hub: NewHub(), Config: ServerConfig{AuthToken: edgeTestRelayTok, EdgeBackend: b}}
-	srv.edgePing = time.Hour
 	m := http.NewServeMux()
 	srv.RegisterRoutes(m)
 	ts := httptest.NewServer(m)
@@ -465,7 +474,7 @@ func TestEdgeHelloWelcomeAndConnectivity(t *testing.T) {
 	ws, w := connectReady(t, ts)
 
 	got, _ := json.Marshal(w)
-	want := `{"accepted":{"local":[],"relay1":["set_relay"],"sensor":[]},"endpoint_id":"ep_1","epoch":1,"generation":1,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":65536,"replay_burst":50,"replay_per_s":20},"pending":{"relay1":["reboot"]},"queued":0,"type":"welcome","v":2}`
+	want := `{"accepted":{"local":[],"relay1":["set_relay"],"sensor":[]},"endpoint_id":"ep_1","epoch":1,"generation":1,"heartbeat_s":120,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":65536,"replay_burst":50,"replay_per_s":20},"pending":{"relay1":["reboot"]},"queued":0,"type":"welcome","v":2}`
 	if string(got) != want {
 		t.Fatalf("welcome\n got %s\nwant %s", got, want)
 	}
@@ -537,38 +546,39 @@ func TestEdgeHelloTimeout(t *testing.T) {
 func TestEdgePingPongAndEviction(t *testing.T) {
 	b := newFakeEdgeBackend()
 	srv, ts := newEdgeServer(t, b)
-	srv.edgePing = 100 * time.Millisecond
 	srv.edgeStale = 600 * time.Millisecond
-	ws, _ := connectReady(t, ts)
-
+	ws, welcome := connectReady(t, ts)
+	// The relay sends no pings (compact protocol spec 5): the welcome says the heartbeat, and the device pings.
+	if welcome["heartbeat_s"] != float64(120) {
+		t.Fatalf("welcome heartbeat_s: %v", welcome["heartbeat_s"])
+	}
+	sendJSON(t, ws, `{"v":2,"type":"ping","id":"d1"}`)
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, data, err := ws.ReadMessage()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != `{"v":2,"type":"ping","id":"p1"}` {
-		t.Fatalf("ping frame %s", data)
-	}
-	// The device may ping too; it gets a pong with the same id.
-	sendJSON(t, ws, `{"v":2,"type":"ping","id":"d1"}`)
-	for {
-		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, data, err := ws.ReadMessage()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(data), `"pong"`) {
-			if string(data) != `{"v":2,"type":"pong","id":"d1"}` {
-				t.Fatalf("pong frame %s", data)
-			}
-			break
-		}
+	if string(data) != `{"v":2,"type":"pong","id":"d1"}` {
+		t.Fatalf("pong frame %s", data)
 	}
 	// Silence: evicted after the stale window, reported offline with heartbeat_timeout.
 	edgeWaitFor(t, "eviction", func() bool {
 		c, _, _, _ := b.snapshot()
 		return len(c) == 2 && c[1].Status == EdgeOffline && c[1].Reason == "heartbeat_timeout"
 	})
+}
+
+func TestEdgeHeartbeatClamp(t *testing.T) {
+	srv := &Server{}
+	for asked, want := range map[int64]time.Duration{0: 120 * time.Second, 10: 30 * time.Second, 90: 90 * time.Second, 1000: 240 * time.Second} {
+		if got := srv.edgeHeartbeat(asked); got != want {
+			t.Errorf("heartbeat_s %d: %s, want %s", asked, got, want)
+		}
+	}
+	srv.Config.EdgeHeartbeatMax = 60 * time.Second
+	if got := srv.edgeHeartbeat(1000); got != 60*time.Second {
+		t.Errorf("configured max: %s", got)
+	}
 }
 
 func TestEdgeRefusedFrames(t *testing.T) {
@@ -1307,7 +1317,7 @@ func TestEdgePushWelcomeAndShutdown(t *testing.T) {
 		t.Fatal("push welcome failed")
 	}
 	f := readFrame(t, ws)
-	if got, _ := json.Marshal(f); string(got) != `{"accepted":{"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","epoch":1,"generation":1,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":65536,"replay_burst":50,"replay_per_s":20},"pending":{},"queued":0,"type":"welcome","v":2}` {
+	if got, _ := json.Marshal(f); string(got) != `{"accepted":{"relay1":["reboot","set_relay"]},"endpoint_id":"ep_1","epoch":1,"generation":1,"heartbeat_s":120,"limits":{"event_burst":50,"event_window":8,"events_per_s":10,"mcp_frame_bytes":65536,"replay_burst":50,"replay_per_s":20},"pending":{},"queued":0,"type":"welcome","v":2}` {
 		t.Fatalf("pushed welcome %s", got)
 	}
 	srv.Drain(t.Context(), EdgeDrainOptions{Window: 50 * time.Millisecond, FlushTimeout: time.Second})

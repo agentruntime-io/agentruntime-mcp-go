@@ -713,7 +713,7 @@ func (ec *edgeConn) onOutcome(m map[string]json.RawMessage, id string) {
 	interrupted, iok := rawBool(m["interrupted"])
 	resolved, rok := rawBool(m["resolved"])
 	recorded, cok := rawOptBool(m["recorded"])
-	if id == "" || !sok || !edgeOutcomeStatuses[status] || !qok || !iok || !rok || !cok {
+	if (id == "" && seq <= 0) || !sok || !edgeOutcomeStatuses[status] || !qok || !iok || !rok || !cok {
 		ec.sendError("invalid_outcome", "an outcome needs id, seq and status done, failed, executing, not_executed or forgotten", id, "outcome")
 		return
 	}
@@ -744,7 +744,9 @@ func (ec *edgeConn) onOutcome(m map[string]json.RawMessage, id string) {
 	case "forgotten":
 		r.Report = EdgeReportRecheckForgotten
 	}
-	ec.recheckAnswered(id)
+	if id != "" {
+		ec.recheckAnswered(id)
+	}
 	ec.report(r, "outcome")
 }
 
@@ -824,6 +826,54 @@ type edgeRecheckFrameOut struct {
 	More  bool          `json:"more"`
 }
 
+// fitRecheck keeps as many recheck items as fit the device's largest frame (hello max_rx, compact protocol spec
+// 3.8) next to n journal_ack seqs; cut is true when some were left for a later frame. Control answers the rest again
+// in the next batch: they are still unknown.
+func (ec *edgeConn) fitRecheck(items []EdgeRecheck, n int) ([]EdgeRecheck, bool) {
+	ec.mu.Lock()
+	maxRx := ec.maxRx
+	ec.mu.Unlock()
+	if maxRx <= 0 || len(items) == 0 {
+		return items, false
+	}
+	// Compact: 21 bytes an item and 4 a seq after about 48 bytes of welcome; JSON: about 110 and 12 after 400.
+	base, per, seqB := 400, 110, 12
+	if ec.compact() {
+		base, per, seqB = 48, 21, 4
+	}
+	fit := (maxRx - base - n*seqB) / per
+	if fit < 1 {
+		fit = 1
+	}
+	if fit >= len(items) {
+		return items, false
+	}
+	return items[:fit], true
+}
+
+// fitJournalAck keeps as many journal_ack seqs (newest first) as fit next to an empty welcome in the device's
+// largest frame; the device retires the rest when they come again, or never needs to (retiring frees a slot early).
+func (ec *edgeConn) fitJournalAck(seqs []int64) []int64 {
+	ec.mu.Lock()
+	maxRx := ec.maxRx
+	ec.mu.Unlock()
+	if maxRx <= 0 {
+		return seqs
+	}
+	base, per := 400, 12
+	if ec.compact() {
+		base, per = 48, 4
+	}
+	fit := max((maxRx-base)/per, 0)
+	if c := 255; fit > c {
+		fit = c
+	}
+	if fit < len(seqs) {
+		return seqs[:fit]
+	}
+	return seqs
+}
+
 // cleanRecheck drops items without an id and repeated ids, and keeps at most 32.
 func cleanRecheck(items []EdgeRecheck) []EdgeRecheck {
 	out := make([]EdgeRecheck, 0, min(len(items), edgeMaxRecheckItems))
@@ -879,7 +929,8 @@ func (ec *edgeConn) trackRecheck(items []EdgeRecheck, more, idleOnly bool) bool 
 
 // sendRecheck sends a recheck frame and waits for its answers. It refuses while another frame waits.
 func (ec *edgeConn) sendRecheck(items []EdgeRecheck, more bool) error {
-	items = cleanRecheck(items)
+	items, cut := ec.fitRecheck(cleanRecheck(items), 0)
+	more = more || cut
 	if len(items) == 0 {
 		return errors.New("no recheck items")
 	}

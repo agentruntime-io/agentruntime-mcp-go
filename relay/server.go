@@ -79,6 +79,12 @@ type ServerConfig struct {
 	EdgeDrainWindow     time.Duration
 	EdgeReconnectSpread time.Duration
 	EdgeReplayPerSecond int
+	// EdgeHeartbeatDefault, EdgeHeartbeatMin and EdgeHeartbeatMax bound the heartbeat a device asks for in hello
+	// (compact protocol spec 5): defaults 120 s, 30 s and 240 s. The maximum must stay under the load balancer's
+	// idle timeout (300 s on the ALB). Zero means the default.
+	EdgeHeartbeatDefault time.Duration
+	EdgeHeartbeatMin     time.Duration
+	EdgeHeartbeatMax     time.Duration
 }
 
 type Server struct {
@@ -90,8 +96,9 @@ type Server struct {
 
 	edgeOnce sync.Once
 	edge     *edgeTable
-	// Edge timings; zero means the defaults (ping every 30 s, evict after 90 s of silence, hello within 30 s).
-	edgePing, edgeStale, edgeHelloWait time.Duration
+	// Edge timings; zero means the defaults. edgeStale overrides the silence timeout (else 2H + 30 s after welcome,
+	// 90 s before it); edgeHelloWait is how long a connection may wait for its hello's welcome (30 s).
+	edgeStale, edgeHelloWait time.Duration
 	// edgeMQTT serves EdgeMQTTPath when set (SetEdgeMQTTHandler).
 	edgeMQTT http.Handler
 	// Reliability timings; zero means the defaults (event batch 100 ms, recheck frame due after 30 s, its attempt
