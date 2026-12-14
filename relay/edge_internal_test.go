@@ -519,10 +519,16 @@ func TestEdgeHelloRefusedAndBackendDown(t *testing.T) {
 	b.announceErr = &EdgeRefusal{Code: "invalid_capabilities", Message: "resources[0].bogus: unknown field"}
 	b.mu.Unlock()
 	expectError(t, ws, "invalid_capabilities")
+	// A refused announce closes the connection (compact protocol spec 2.6); the device reconnects later.
+	expectClosed(t, ws)
 
 	b.mu.Lock()
 	b.announceErr = errors.New("control down")
 	b.mu.Unlock()
+	ws, _, err = dialEdge(t, ts, edgeTestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sendJSON(t, ws, `{"v":2,"type":"hello","fw":"x","capabilities":`+testCaps+`}`)
 	expectError(t, ws, "unavailable")
 	expectClosed(t, ws)
@@ -621,10 +627,6 @@ func TestEdgeRefusedFrames(t *testing.T) {
 	big := `{"v":2,"type":"event","id":"1.1.3","resource":"relay1","event":"any_event","key":"big","payload":{"x":"` + strings.Repeat("a", EdgeMaxFrameBytes) + `"}}`
 	sendJSON(t, ws, big)
 	expectError(t, ws, "frame_too_large")
-	if err := ws.WriteMessage(websocket.BinaryMessage, []byte{1, 2, 3}); err != nil {
-		t.Fatal(err)
-	}
-	expectError(t, ws, "unsupported_frame")
 	for _, bad := range []string{
 		`{"v":2,"type":"ack","status":"done"}`,
 		`{"v":2,"type":"ack","id":"c","status":"maybe"}`,
@@ -676,6 +678,14 @@ func TestEdgeRefusedFrames(t *testing.T) {
 	}
 	if _, e, _, _ := b.snapshot(); len(e) != 1 || e[0].Key != "ok32" {
 		t.Fatalf("events %+v", e)
+	}
+	// A binary frame on a JSON connection is refused and closes it (compact protocol spec 4).
+	if err := ws.WriteMessage(websocket.BinaryMessage, []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	expectError(t, ws, "unsupported_frame")
+	if f := readFrame(t, ws); f["type"] != "close" || f["reason"] != "protocol_error" {
+		t.Fatalf("want close protocol_error, got %v", f)
 	}
 }
 

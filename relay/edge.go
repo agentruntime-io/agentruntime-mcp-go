@@ -100,6 +100,9 @@ const (
 	EdgeCloseRotated        = "rotated"
 	EdgeCloseReplaced       = "replaced"
 	EdgeCloseServerShutdown = "server_shutdown"
+	// EdgeCloseProtocolError: a frame of the other codec mid-session, a compact frame with a bad header, or a hello
+	// that cannot be read (compact protocol spec 3.1, 4).
+	EdgeCloseProtocolError = "protocol_error"
 	// EdgeCloseReconfigured: an adapted endpoint's mapping was saved (reliability spec 14.4); the device reconnects
 	// and the relay builds its hello from the new mapping. Control sends it on the close route ("Reconnect now").
 	EdgeCloseReconfigured = "reconfigured"

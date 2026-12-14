@@ -132,13 +132,9 @@ func TestEdgeCompactSessionDynamic(t *testing.T) {
 		t.Fatalf("event %+v", ev)
 	}
 
-	// Ping is answered with a compact pong; a text frame on a compact session is refused.
+	// Ping is answered with a compact pong.
 	d.send(`{"v":2,"type":"ping"}`)
 	d.readType("pong")
-	_ = d.ws.WriteMessage(websocket.TextMessage, []byte(`{"v":2,"type":"ping"}`))
-	if e := d.readType("error"); e["code"] != "invalid_frame" {
-		t.Fatalf("text on compact: %v", e)
-	}
 
 	// A late ack whose seq the session does not know goes to the backend by seq.
 	d.sendRaw([]byte{0x11, 0, 7, 0, 0, 0, 77, 255, 255, 0})
@@ -152,6 +148,23 @@ func TestEdgeCompactSessionDynamic(t *testing.T) {
 		}
 		return false
 	})
+
+	// A body that does not fit its layout is refused and the session stays.
+	d.sendRaw([]byte{0x03, 0, 1, 9})
+	if e := d.readType("error"); e["code"] != "invalid_frame" {
+		t.Fatalf("bad ping body: %v", e)
+	}
+	d.send(`{"v":2,"type":"ping"}`)
+	d.readType("pong")
+
+	// A text frame on a compact session is refused and closes it (spec 4, conformance C1).
+	_ = d.ws.WriteMessage(websocket.TextMessage, []byte(`{"v":2,"type":"ping"}`))
+	if e := d.readType("error"); e["code"] != "invalid_frame" {
+		t.Fatalf("text on compact: %v", e)
+	}
+	if c := d.readType("close"); c["reason"] != "protocol_error" {
+		t.Fatalf("close after text on compact: %v", c)
+	}
 }
 
 const profileTable = `{"mode":"profile","profile":{"number":1042,"version":3,"hash":"924d33601fda955e"},
@@ -211,6 +224,15 @@ func TestEdgeCompactProfileSession(t *testing.T) {
 		defer b.mu.Unlock()
 		return len(b.states) == 1 && string(b.states[0].State) == `{"relay":false}`
 	})
+
+	// A length that does not match the bytes that follow closes the connection (spec 3.1, conformance C2).
+	d.sendRaw([]byte{0x03, 0, 5})
+	if e := d.readType("error"); e["code"] != "invalid_frame" {
+		t.Fatalf("bad length: %v", e)
+	}
+	if c := d.readType("close"); c["reason"] != "protocol_error" {
+		t.Fatalf("close after a bad length: %v", c)
+	}
 }
 
 func TestEdgeMaxRxSplitsRecheck(t *testing.T) {

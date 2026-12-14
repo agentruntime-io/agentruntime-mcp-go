@@ -753,15 +753,18 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 	}
 	if ec.compact() {
 		if text {
+			// A frame of the other codec mid-session closes the connection (spec 4, conformance C1).
 			ec.sendError("invalid_frame", "this connection uses the compact codec: binary frames only", "", "text")
+			go ec.closeWithReason(EdgeCloseProtocolError)
 			return
 		}
 		js, err := ec.codec.Load().Decode(data)
 		if err != nil {
 			ec.sendError("invalid_frame", err.Error(), "", "compact")
-			if edgecodec.Opcode(data) == edgecodec.OpHello {
-				ec.setCloseReason("protocol_error")
-				ec.base.Close()
+			// A bad header (spec 3.1, conformance C2) or a hello that cannot be read ends the connection; a body
+			// that does not fit its layout is refused and the connection stays.
+			if errors.Is(err, edgecodec.ErrFraming) || edgecodec.Opcode(data) == edgecodec.OpHello {
+				go ec.closeWithReason(EdgeCloseProtocolError)
 			}
 			return
 		}
@@ -769,6 +772,7 @@ func (ec *edgeConn) handleFrame(text bool, data []byte, at time.Time) {
 	}
 	if !text {
 		ec.sendError("unsupported_frame", "a JSON connection uses text frames only", "", "binary")
+		go ec.closeWithReason(EdgeCloseProtocolError)
 		return
 	}
 	if len(data) > EdgeMaxFrameBytes && !ec.largeMCPResponse(data) {
@@ -942,6 +946,10 @@ func (ec *edgeConn) onHello(m map[string]json.RawMessage, id string) {
 			code = "invalid_capabilities"
 		}
 		ec.sendError(code, refusal.Message, id, "hello")
+		// The relay closes the connection after the refusal (spec 2.6). No close frame: the error is the device's
+		// reason, and it retries on its own slow refusal backoff.
+		ec.setCloseReason("announce_refused")
+		ec.base.Close()
 		return
 	}
 	if err == nil && (w.Epoch <= 0 || w.Generation <= 0) {
