@@ -22,8 +22,16 @@ const MaxBody = 0xFFFE
 // ErrFrame is a frame the codec cannot read or write; the relay answers invalid_frame.
 var ErrFrame = errors.New("edgecodec: invalid frame")
 
+// ErrFraming marks a frame whose header is wrong (a length that does not match, or an extended length on a frame
+// that may not use it). It is also an ErrFrame; the relay closes the connection on it (compact protocol spec 3.1).
+var ErrFraming = errors.New("edgecodec: bad frame header")
+
 func frameErr(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrFrame, fmt.Sprintf(format, args...))
+}
+
+func framingErr(format string, args ...any) error {
+	return fmt.Errorf("%w: %w: %s", ErrFrame, ErrFraming, fmt.Sprintf(format, args...))
 }
 
 // Header writes a frame header for body: op, u16 length, or 0xFFFF + u32 for an MCP frame over MaxBody.
@@ -41,20 +49,20 @@ func Header(op byte, n int) ([]byte, error) {
 // Split reads one frame from b (a WebSocket message or an MQTT payload: exactly one frame).
 func Split(b []byte) (op byte, body []byte, err error) {
 	if len(b) < 3 {
-		return 0, nil, frameErr("shorter than the 3-byte header")
+		return 0, nil, framingErr("shorter than the 3-byte header")
 	}
 	op, n, hl := b[0], int(binary.BigEndian.Uint16(b[1:3])), 3
 	if n == 0xFFFF {
 		if op != OpMCPRequest && op != OpMCPResponse {
-			return 0, nil, frameErr("extended length on a %s frame", opNames[op])
+			return 0, nil, framingErr("extended length on a %s frame", opNames[op])
 		}
 		if len(b) < 7 {
-			return 0, nil, frameErr("short extended header")
+			return 0, nil, framingErr("short extended header")
 		}
 		n, hl = int(binary.BigEndian.Uint32(b[3:7])), 7
 	}
 	if len(b)-hl != n {
-		return 0, nil, frameErr("length %d does not match the %d bytes that follow", n, len(b)-hl)
+		return 0, nil, framingErr("length %d does not match the %d bytes that follow", n, len(b)-hl)
 	}
 	return op, b[hl:], nil
 }
