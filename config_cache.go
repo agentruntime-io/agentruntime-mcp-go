@@ -38,7 +38,8 @@ var (
 
 func fetchControlConfigCached(token string, configSchema map[string]any, runtimeContext map[string]any) (ConfigView, error) {
 	if token == "" {
-		return fetchControlConfigWithRetry(token, configSchema, runtimeContext)
+		cfg, _, err := fetchControlConfigWithRetryPolicy(token, configSchema, runtimeContext)
+		return cfg, err
 	}
 
 	key := configCacheKey(token, configSchema, runtimeContext)
@@ -62,11 +63,16 @@ func fetchControlConfigCached(token string, configSchema map[string]any, runtime
 		}
 		configCacheMu.RUnlock()
 
-		cfg, err := fetchControlConfigWithRetry(token, configSchema, runtimeContext)
+		cfg, noStore, err := fetchControlConfigWithRetryPolicy(token, configSchema, runtimeContext)
 		if err != nil {
 			return nil, err
 		}
-		if cfg != nil {
+		if noStore {
+			// Control said not to keep it (a persistent agent's token): drop any older entry and keep nothing.
+			configCacheMu.Lock()
+			delete(configCache, key)
+			configCacheMu.Unlock()
+		} else if cfg != nil {
 			putConfigCacheEntry(key, cfg)
 		}
 		return cloneConfigView(cfg), nil
@@ -191,29 +197,38 @@ func configRetryBudget() time.Duration {
 }
 
 func fetchControlConfigWithRetry(token string, configSchema map[string]any, runtimeContext map[string]any) (ConfigView, error) {
+	cfg, _, err := fetchControlConfigWithRetryPolicy(token, configSchema, runtimeContext)
+	return cfg, err
+}
+
+// fetchControlConfigWithRetryPolicy is fetchControlConfigWithRetry that also reports Control's no-store answer.
+func fetchControlConfigWithRetryPolicy(token string, configSchema map[string]any, runtimeContext map[string]any) (ConfigView, bool, error) {
 	deadline := time.Now().Add(configRetryBudget())
 
 	for attempt := 0; ; attempt++ {
 		p, err := fetchControlPayload(token, configSchema, runtimeContext)
 		if err == nil {
-			if p == nil || p.Config == nil {
-				return ConfigView{}, nil
+			if p == nil {
+				return ConfigView{}, false, nil
 			}
-			return p.Config, nil
+			if p.Config == nil {
+				return ConfigView{}, p.NoStore, nil
+			}
+			return p.Config, p.NoStore, nil
 		}
 
 		var ce *ControlError
 		if !errors.As(err, &ce) || ce.Status != 429 {
-			return nil, err
+			return nil, false, err
 		}
 
 		wait := rateLimitWaitDuration(ce, attempt)
 		if wait <= 0 {
-			return nil, err
+			return nil, false, err
 		}
 		if time.Now().Add(wait).After(deadline) {
 			logWarn("mcp control config: rate limit retry budget exhausted after %d attempt(s)", attempt+1)
-			return nil, err
+			return nil, false, err
 		}
 		if wait >= rateLimitWaitLogThreshold {
 			logWarn("mcp control config: rate limited (capacity), waiting %s before retry (attempt %d)", wait, attempt+1)

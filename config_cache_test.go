@@ -136,3 +136,60 @@ func TestRateLimitWaitDuration_UsesRetryAfter(t *testing.T) {
 		t.Fatalf("wait = %v", wait)
 	}
 }
+
+// Control answers Cache-Control: no-store for a persistent agent's connector token (advisor R2, D2): every call asks
+// Control again, so a revoked agent's next call fails instead of running on a cached config.
+func TestFetchControlConfigCached_NoStoreIsNeverCached(t *testing.T) {
+	resetConfigCacheForTest()
+	var calls atomic.Int32
+	var revoked atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Cache-Control", "no-store")
+		if revoked.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"agent_suspended"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"api_key": "secret"}})
+	}))
+	defer srv.Close()
+	t.Setenv("MCP_CONTROL_SERVER_URL", srv.URL)
+	t.Setenv("MCP_CONFIG_CACHE_TTL_SEC", "120")
+	t.Setenv("MCP_CONFIG_RETRY_BUDGET_SEC", "1")
+
+	schema := map[string]any{"api_key": map[string]any{"type": "string"}}
+	ctx := map[string]any{"instance_id": "inst-1", "tool_name": "send"}
+	for i := 0; i < 3; i++ {
+		cfg, err := fetchControlConfigCached("agent-tok", schema, ctx)
+		if err != nil || cfg["api_key"] != "secret" {
+			t.Fatalf("call %d: %v %v", i, cfg, err)
+		}
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("control calls %d, want 3 (nothing cached)", got)
+	}
+	revoked.Store(true)
+	if _, err := fetchControlConfigCached("agent-tok", schema, ctx); err == nil {
+		t.Fatal("a revoked agent's next call still got a config")
+	}
+	configCacheMu.RLock()
+	n := len(configCache)
+	configCacheMu.RUnlock()
+	if n != 0 {
+		t.Fatalf("cache holds %d entries", n)
+	}
+}
+
+func TestControlNoStore(t *testing.T) {
+	cases := map[string]bool{"": false, "no-store": true, "private, no-store": true, "No-Cache": true, "max-age=60": false}
+	for v, want := range cases {
+		h := http.Header{}
+		if v != "" {
+			h.Set("Cache-Control", v)
+		}
+		if got := controlNoStore(h); got != want {
+			t.Errorf("%q: %v", v, got)
+		}
+	}
+}
