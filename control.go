@@ -29,6 +29,22 @@ type ControlPayload struct {
 	ConfigSchema map[string]any
 	Bridge       map[string]any
 	Composio     map[string]any // Composio executor: toolkit, allowlist, published_tools
+	// NoStore is true when Control answered Cache-Control: no-store (or no-cache). The config cache then keeps nothing:
+	// Control sends it for a persistent agent's connector token, whose rights it checks live on every call.
+	NoStore bool
+}
+
+// controlNoStore reports whether a Cache-Control header forbids keeping the answer.
+func controlNoStore(h http.Header) bool {
+	for _, v := range h.Values("Cache-Control") {
+		for _, d := range strings.Split(v, ",") {
+			switch strings.ToLower(strings.TrimSpace(d)) {
+			case "no-store", "no-cache":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func fetchControlPayload(token string, configSchema map[string]any, runtimeContext map[string]any) (*ControlPayload, error) {
@@ -78,7 +94,7 @@ func fetchControlPayload(token string, configSchema map[string]any, runtimeConte
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		return nil, fmt.Errorf("%w: invalid response: %v", ErrControlConfig, err)
 	}
-	out := &ControlPayload{}
+	out := &ControlPayload{NoStore: controlNoStore(resp.Header)}
 	if c, ok := data["config"].(map[string]any); ok {
 		out.Config = ConfigView(c)
 	}
