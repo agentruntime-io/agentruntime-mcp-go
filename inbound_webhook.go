@@ -37,8 +37,9 @@ func ConnectorWebhookPath(adapter, routeToken string) string {
 // InboundWebhookSpec describes one connector's vendor webhook. ServeInboundWebhook turns it
 // into the HTTP handler, so every connector gets the same route-token lookup, body cap,
 // constant-time secret handling, idempotency key, hand-over to control and reply. Only what
-// is vendor specific is written per connector: Verify, EventType and EventKey, and Enrich
-// when the vendor's webhook carries too little to start a workflow with.
+// is vendor specific is written per connector: Verify, EventType and EventKey, Enrich when the
+// vendor's webhook carries too little to start a workflow with, and Respond when the vendor
+// sends calls that are answered but are no event.
 type InboundWebhookSpec struct {
 	// Adapter is the registry name (telegram, github, ...). The route is /{Adapter}/webhook/{route_token}.
 	Adapter string
@@ -47,6 +48,15 @@ type InboundWebhookSpec struct {
 	// Verify authenticates the vendor call against the secret and returns nil only when it is
 	// genuine. It is never called with an empty secret.
 	Verify func(r *http.Request, body []byte, vendorSecret string) error
+	// Respond, when set, runs right after Verify accepted the call and may answer the vendor
+	// directly: a non-nil reply is written with status 200 and nothing is posted to control. It
+	// serves two needs of a genuine call that is not an event for a workflow: a setup handshake
+	// that wants an answer in the body (Slack's url_verification challenge), and a delivery the
+	// connector ignores on purpose (the bot's own message, an edit), which must get a clean 200
+	// because vendors retry other answers and may switch the subscription off. nil goes on with
+	// the delivery as usual. It never sees a call Verify refused, so a caller without the secret
+	// gets no answer out of it.
+	Respond func(r *http.Request, body []byte) *InboundReply
 	// EventType returns the manifest event id of this delivery, or "" when the body is not a
 	// recognised event (the delivery is then refused with 400 and nothing is posted).
 	EventType func(r *http.Request, body []byte) string
@@ -69,6 +79,28 @@ type InboundWebhookSpec struct {
 	Enrich func(ctx context.Context, ingress TriggerIngress, r *http.Request, body []byte) (*InboundEnrichment, error)
 	// Env defaults to LoadTriggerEnv (read per request, so tests can point it at a fake).
 	Env func() TriggerEnv
+}
+
+// InboundReply is a direct 200 answer to a verified vendor call that is not posted to control.
+// The zero value answers {"ok":true}, the same as a posted event.
+type InboundReply struct {
+	// ContentType defaults to application/json.
+	ContentType string
+	// Body defaults to {"ok":true}.
+	Body []byte
+}
+
+func writeInboundReply(w http.ResponseWriter, reply InboundReply) {
+	if reply.ContentType == "" {
+		reply.ContentType = "application/json"
+	}
+	if len(reply.Body) == 0 {
+		reply.Body = []byte(`{"ok":true}`)
+	}
+	w.Header().Set("Content-Type", reply.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(reply.Body)
 }
 
 // InboundEnrichment is what an Enrich hook returns for one verified delivery.
@@ -103,12 +135,13 @@ func MountInboundWebhook(mux *http.ServeMux, spec InboundWebhookSpec) {
 //  2. body read under the cap (413)
 //  3. the route token is resolved by control (404 unknown or off, 503 control unavailable)
 //  4. an empty secret is refused (401), then the connector's Verify runs (401)
-//  5. the event type is named (400 when the connector does not recognise the delivery)
-//  6. Enrich, when set, builds the payload, type, key and channel message (503 when it fails,
+//  5. Respond, when set, may answer directly (200, nothing is posted)
+//  6. the event type is named (400 when the connector does not recognise the delivery)
+//  7. Enrich, when set, builds the payload, type, key and channel message (503 when it fails,
 //     so the vendor retries)
-//  7. the event is posted to control, which answers after committing it (502 when control
+//  8. the event is posted to control, which answers after committing it (502 when control
 //     fails, so the vendor retries; 404/400 from control are passed on)
-//  8. 200 {"ok":true}, also for a duplicate and for an event no trigger wants
+//  9. 200 {"ok":true}, also for a duplicate and for an event no trigger wants
 func ServeInboundWebhook(spec InboundWebhookSpec) http.HandlerFunc {
 	adapter := normalizeAdapterSlug(spec.Adapter)
 	prefix := "/" + adapter + "/webhook/"
@@ -193,6 +226,13 @@ func ServeInboundWebhook(spec InboundWebhookSpec) http.HandlerFunc {
 			return
 		}
 
+		if spec.Respond != nil {
+			if reply := spec.Respond(r, body); reply != nil {
+				writeInboundReply(w, *reply)
+				return
+			}
+		}
+
 		eventType := ""
 		if spec.EventType != nil {
 			eventType = strings.TrimSpace(spec.EventType(r, body))
@@ -232,9 +272,7 @@ func ServeInboundWebhook(spec InboundWebhookSpec) http.HandlerFunc {
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		writeInboundReply(w, InboundReply{})
 	}
 }
 
