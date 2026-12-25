@@ -56,21 +56,7 @@ func (p *proxyClient) post(payload map[string]any) (map[string]any, error) {
 	if p.bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+p.bearerToken)
 	}
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrProxyTarget, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("%w: target returned %d: %s", ErrProxyTarget, resp.StatusCode, string(b))
-	}
-	var result map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrProxyTarget, err)
-	}
-	return result, nil
+	return forwardJSONRPC(req)
 }
 
 func (p *proxyClient) loadOverlay() map[string]any {
@@ -148,10 +134,7 @@ func (p *proxyClient) fetchAndMergeTools() ([]any, error) {
 	return tools, nil
 }
 
-func writeJSONRPCResponse(w http.ResponseWriter, id any, result map[string]any, rpcErr *struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}) {
+func writeJSONRPCResponse(w http.ResponseWriter, id any, result map[string]any, rpcErr *rpcError) {
 	w.Header().Set("Content-Type", "application/json")
 	var body map[string]any
 	if rpcErr != nil {
@@ -196,20 +179,14 @@ func RunProxy(targetURL, overlayFile, bearerToken, host string, port int) error 
 
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err != nil {
-			writeJSONRPCResponse(w, nil, nil, &struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			}{-32700, "Parse error"})
+			writeJSONRPCResponse(w, nil, nil, jsonRPCErr(-32700, "Parse error"))
 			return
 		}
 		r.Body.Close()
 
 		var data map[string]any
 		if err := json.Unmarshal(bodyBytes, &data); err != nil {
-			writeJSONRPCResponse(w, nil, nil, &struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			}{-32700, "Parse error"})
+			writeJSONRPCResponse(w, nil, nil, jsonRPCErr(-32700, "Parse error"))
 			return
 		}
 
@@ -219,10 +196,7 @@ func RunProxy(targetURL, overlayFile, bearerToken, host string, port int) error 
 		if method == "tools/list" {
 			tools, err := proxy.fetchAndMergeTools()
 			if err != nil {
-				writeJSONRPCResponse(w, reqID, nil, &struct {
-					Code    int    `json:"code"`
-					Message string `json:"message"`
-				}{-32603, err.Error()})
+				writeJSONRPCResponse(w, reqID, nil, forwardErr(err))
 				return
 			}
 			writeJSONRPCResponse(w, reqID, map[string]any{"tools": tools}, nil)
@@ -246,27 +220,17 @@ func RunProxy(targetURL, overlayFile, bearerToken, host string, port int) error 
 				"params":  map[string]any{"name": name, "arguments": args},
 			})
 			if err != nil {
-				writeJSONRPCResponse(w, reqID, nil, &struct {
-					Code    int    `json:"code"`
-					Message string `json:"message"`
-				}{-32603, err.Error()})
+				writeJSONRPCResponse(w, reqID, nil, forwardErr(err))
 				return
 			}
-			result, _ := res["result"].(map[string]any)
-			if result == nil {
-				result = map[string]any{}
-			}
-			writeJSONRPCResponse(w, reqID, result, nil)
+			writeForwarded(w, reqID, res)
 			return
 		}
 
 		// Forward all other methods (initialize, notifications/initialized, etc.) to target
 		res, err := proxy.post(data)
 		if err != nil {
-			writeJSONRPCResponse(w, reqID, nil, &struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			}{-32603, err.Error()})
+			writeJSONRPCResponse(w, reqID, nil, forwardErr(err))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
