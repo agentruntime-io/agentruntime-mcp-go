@@ -62,50 +62,30 @@ func bridgeHTTPHandler(w http.ResponseWriter, r *http.Request) {
 	token := extractToken(r)
 	payload, err := fetchControlPayload(token, map[string]any{}, ctx)
 	if err != nil {
-		writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, bridgeControlErr(err)))
+		writeJSONRPCResponse(w, reqID, nil, notSentErr(bridgeControlErr(err)))
 		return
 	}
 	upstream, err := bridgeUpstreamFromPayload(payload)
 	if err != nil {
-		writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, err.Error()))
+		writeJSONRPCResponse(w, reqID, nil, notSentErr(err.Error()))
 		return
 	}
 
 	authHdr, err := ApplyBridgeHeaders(payload.Config, payload.Bridge)
 	if err != nil {
-		writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, "upstream auth: "+err.Error()))
+		writeJSONRPCResponse(w, reqID, nil, notSentErr("upstream auth: "+err.Error()))
 		return
 	}
 
+	res, err := bridgePost(upstream, data, authHdr)
+	if err != nil {
+		writeJSONRPCResponse(w, reqID, nil, forwardErr(err))
+		return
+	}
 	switch method {
-	case "tools/list":
-		res, err := bridgePost(upstream, data, authHdr)
-		if err != nil {
-			writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, err.Error()))
-			return
-		}
-		result, _ := res["result"].(map[string]any)
-		if result == nil {
-			result = map[string]any{}
-		}
-		writeJSONRPCResponse(w, reqID, result, nil)
-	case "tools/call":
-		res, err := bridgePost(upstream, data, authHdr)
-		if err != nil {
-			writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, err.Error()))
-			return
-		}
-		result, _ := res["result"].(map[string]any)
-		if result == nil {
-			result = map[string]any{}
-		}
-		writeJSONRPCResponse(w, reqID, result, nil)
+	case "tools/list", "tools/call":
+		writeForwarded(w, reqID, res)
 	default:
-		res, err := bridgePost(upstream, data, authHdr)
-		if err != nil {
-			writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, err.Error()))
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(res)
 	}
@@ -157,21 +137,7 @@ func bridgePost(targetURL string, payload map[string]any, extra http.Header) (ma
 			req.Header.Set(k, v)
 		}
 	}
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrProxyTarget, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("%w: target returned %d: %s", ErrProxyTarget, resp.StatusCode, string(b))
-	}
-	var result map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrProxyTarget, err)
-	}
-	return result, nil
+	return forwardJSONRPC(req)
 }
 
 func toolNameFromParams(data map[string]any) (string, bool) {
@@ -194,14 +160,4 @@ func bridgeControlErr(err error) string {
 		}
 	}
 	return err.Error()
-}
-
-func jsonRPCErr(code int, msg string) *struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-} {
-	return &struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}{code, msg}
 }

@@ -9,12 +9,14 @@ import (
 	"strings"
 )
 
+// composioAPIBase is a variable so tests can stand in for Composio.
+var composioAPIBase = "https://backend.composio.dev/api/v3.1"
+
 const (
 	// ComposioExecutorMountPath is the shared MCP route for the Composio executor
 	// (Control catalog rows with mode composio). Same platform layer as BridgeMountPath —
 	// not a connectors/go-connectors package.
 	ComposioExecutorMountPath = "/composio/mcp"
-	composioAPIBase           = "https://backend.composio.dev/api/v3.1"
 )
 
 // HandlerForComposioExecutor returns the Composio executor HTTP handler (Option B REST).
@@ -74,12 +76,12 @@ func composioHTTPHandler(w http.ResponseWriter, r *http.Request) {
 	token := extractToken(r)
 	payload, err := fetchControlPayload(token, map[string]any{}, ctx)
 	if err != nil {
-		writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, composioControlErr(err)))
+		writeJSONRPCResponse(w, reqID, nil, notSentErr(composioControlErr(err)))
 		return
 	}
 	composioMeta, err := composioMetaFromPayload(payload)
 	if err != nil {
-		writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, err.Error()))
+		writeJSONRPCResponse(w, reqID, nil, notSentErr(err.Error()))
 		return
 	}
 
@@ -90,7 +92,7 @@ func composioHTTPHandler(w http.ResponseWriter, r *http.Request) {
 	case "tools/call":
 		result, callErr := composioCallTool(payload, composioMeta, data)
 		if callErr != nil {
-			writeJSONRPCResponse(w, reqID, nil, jsonRPCErr(-32603, callErr.Error()))
+			writeJSONRPCResponse(w, reqID, nil, forwardErr(callErr))
 			return
 		}
 		writeJSONRPCResponse(w, reqID, result, nil)
@@ -226,23 +228,23 @@ func composioCallTool(payload *ControlPayload, meta map[string]any, data map[str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", apiKey)
 
-	client := &http.Client{}
-	resp, err := client.Do(req)
+	resp, err := doForward(&http.Client{}, req)
 	if err != nil {
-		return nil, fmt.Errorf("composio execute: %w", err)
+		return nil, withOutcome(err, fmt.Errorf("composio execute: %w", err))
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &forwardError{outcome: OutcomeUnknown, err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("composio execute HTTP %d: %s", resp.StatusCode, string(respBody))
+		return nil, &forwardError{outcome: statusOutcome(resp.StatusCode),
+			err: fmt.Errorf("composio execute HTTP %d: %s", resp.StatusCode, string(respBody))}
 	}
 
 	var parsed map[string]any
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return nil, fmt.Errorf("composio execute invalid JSON: %w", err)
+		return nil, &forwardError{outcome: OutcomeUnknown, err: fmt.Errorf("composio execute invalid JSON: %w", err)}
 	}
 	return composioMCPResult(parsed), nil
 }
